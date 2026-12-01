@@ -1,0 +1,10 @@
+{
+  "name": "RoomFit AR",
+  "description": "Try real-world-scale 3D furniture in your room using your phone camera with augmented reality.",
+  "requestFramePermissions": [
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

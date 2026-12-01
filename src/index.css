@@ -1,0 +1,75 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Custom model-viewer host styling */
+model-viewer {
+  width: 100%;
+  height: 100%;
+  display: block;
+  background-color: #f3f1ec;
+  --poster-color: transparent;
+  --progress-bar-color: #14532d;
+  --progress-bar-height: 3px;
+}
+
+model-viewer.ar-live-model-viewer {
+  background-color: transparent;
+}
+
+/* Hide model-viewer's built-in floating icon button so we render our prominent branded ARButton */
+model-viewer::part(default-ar-button) {
+  display: none;
+}
+
+/* WebXR DOM Overlay HUD visibility: shown only while presenting in live AR */
+model-viewer .ar-hud-overlay {
+  display: none;
+}
+
+model-viewer[ar-status="session-started"] .ar-hud-overlay,
+model-viewer[ar-status="object-placed"] .ar-hud-overlay {
+  display: flex;
+}
+
+/* Hide studio 3D controls inside active WebXR camera feed */
+model-viewer[ar-status="session-started"] .studio-only-overlay,
+model-viewer[ar-status="object-placed"] .studio-only-overlay {
+  display: none;
+}
+
+@keyframes subtle-reticle-pulse {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.65;
+  }
+}
+
+.reticle-ring {
+  animation: subtle-reticle-pulse 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reticle-ring {
+    animation: none;
+  }
+}
