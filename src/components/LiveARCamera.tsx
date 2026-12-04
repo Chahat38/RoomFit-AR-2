@@ -32,15 +32,17 @@ import type {
 import type { DeviceCapabilities } from '../utils/device';
 import {
   classifyFloorPitch,
+  computeDeviceToWorldBasis,
   computeNormalizedTiltDeg,
-  extractCameraYawPitch,
   getReticlePerspectiveAngle,
   OpticalFloorAnalyzer,
   OpticalFloorTracker,
+  projectWorldRayToOffsetPct,
   triggerHaptic,
-  wrapAngleDeg,
+  type DeviceBasis,
   type PitchStatus,
   type TrackedFeatureDot,
+  type Vec3,
 } from '../utils/floorDetector';
 
 interface LiveARCameraProps {
@@ -154,23 +156,24 @@ export function LiveARCamera({
   const outOfViewSinceRef = useRef<number | null>(null);
 
   // World-anchor snapshot captured at the exact moment user places or finishes dragging
-  const anchorOrientationRef = useRef<{ yaw: number | null; pitch: number | null }>({
-    yaw: null,
-    pitch: null,
-  });
+  const cameraRequestIdRef = useRef<number>(0);
+  const liveBasisRef = useRef<DeviceBasis | null>(null);
+  const hasRelativeOrientationRef = useRef<boolean>(false);
+  const lastOrientationTsRef = useRef<number>(0);
+  const anchorRayRef = useRef<Vec3 | null>(null);
   const opticalOffsetRef = useRef<{ xPct: number; yPct: number }>({ xPct: 0, yPct: 0 });
   const currentWorldOffsetPctRef = useRef<{ xPct: number; yPct: number }>({ xPct: 0, yPct: 0 });
+  const settledTargetPxRef = useRef<{ xPx: number; yPx: number }>({ xPx: 0, yPx: 0 });
   const smoothedRenderPxRef = useRef<{ xPx: number; yPx: number }>({ xPx: 0, yPx: 0 });
 
   const snapshotWorldAnchor = useCallback(() => {
-    const { yaw, pitch } = extractCameraYawPitch(
-      orientationRef.current.alpha,
-      orientationRef.current.beta,
-      orientationRef.current.gamma
-    );
-    anchorOrientationRef.current = { yaw, pitch };
+    const basis = liveBasisRef.current;
+    anchorRayRef.current = basis
+      ? { x: basis.forward.x, y: basis.forward.y, z: basis.forward.z }
+      : null;
     opticalOffsetRef.current = { xPct: 0, yPct: 0 };
     currentWorldOffsetPctRef.current = { xPct: 0, yPct: 0 };
+    settledTargetPxRef.current = { xPx: 0, yPx: 0 };
     smoothedRenderPxRef.current = { xPx: 0, yPx: 0 };
     trackerRef.current?.reset();
     setOffscreenDir(null);
@@ -247,6 +250,7 @@ export function LiveARCamera({
   }, []);
 
   const startBackCamera = useCallback(async () => {
+    const reqId = ++cameraRequestIdRef.current;
     setCameraState('requesting');
     setCameraError(null);
     stopCamera();
@@ -265,46 +269,59 @@ export function LiveARCamera({
       return;
     }
 
-    // Check whether iOS requires an explicit tap to unlock tilt sensors
+    // Never block camera startup on iOS motion permission (requires an explicit user tap anyway)
     const DeviceOrientationEvt = window.DeviceOrientationEvent as unknown as {
       requestPermission?: () => Promise<'granted' | 'denied'>;
     };
-    if (typeof DeviceOrientationEvt?.requestPermission === 'function') {
-      const ok = await requestMotionPermission();
-      if (!ok) {
-        setNeedsMotionPermission(true);
-      }
+    if (
+      typeof DeviceOrientationEvt?.requestPermission === 'function' &&
+      orientationRef.current.beta === null
+    ) {
+      setNeedsMotionPermission(true);
     }
 
     try {
       let stream: MediaStream;
       try {
-        // 720p @ 30fps starts fast, stays crisp on phone screens, and prevents overheating
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { exact: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { ideal: 30, max: 30 },
-          },
-          audio: false,
-        });
-      } catch {
+        // Single fast constraint call using ideal:'environment' avoids 1-3s OverconstrainedError retries on phones
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
+            width: { ideal: 960, max: 1280 },
+            height: { ideal: 540, max: 720 },
           },
+          audio: false,
+        });
+      } catch (firstErr) {
+        const name = firstErr instanceof DOMException ? firstErr.name : '';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+          throw firstErr;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: true,
           audio: false,
         });
       }
 
-      streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play().catch(() => undefined);
+      // Discard stale stream if component unmounted or a newer request started
+      if (reqId !== cameraRequestIdRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
       }
+
+      streamRef.current = stream;
+      const video = videoRef.current;
+      if (video) {
+        video.srcObject = stream;
+        const playPromise = video.play().catch(() => undefined);
+        // Reveal feed immediately once play resolves or after a brief cap so UI never hangs
+        await Promise.race([
+          playPromise,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 250)),
+        ]);
+      }
+
+      if (reqId !== cameraRequestIdRef.current) return;
 
       analyzerRef.current?.reset();
       setCameraState('active');
@@ -312,6 +329,7 @@ export function LiveARCamera({
       setScanProgress((prev) => (prev === 100 ? 100 : 0));
       setFeatureDots([]);
     } catch (err) {
+      if (reqId !== cameraRequestIdRef.current) return;
       const errorName = err instanceof DOMException ? err.name : '';
       if (errorName === 'NotAllowedError' || errorName === 'PermissionDeniedError') {
         setCameraState('denied');
@@ -326,16 +344,17 @@ export function LiveARCamera({
       } else {
         setCameraState('denied');
         setCameraError(
-          'Tap "Open Back Camera" to grant camera permission and start scanning your floor.'
+          'Tap "Retry Camera" to grant camera permission and start scanning your floor.'
         );
       }
     }
-  }, [capabilities.isSecureContext, requestMotionPermission, stopCamera]);
+  }, [capabilities.isSecureContext, stopCamera]);
 
   // Launch back camera on mount & clean up on unmount
   useEffect(() => {
     startBackCamera();
     return () => {
+      cameraRequestIdRef.current += 1;
       stopCamera();
     };
   }, [startBackCamera, stopCamera]);
@@ -374,7 +393,8 @@ export function LiveARCamera({
     return () => window.clearTimeout(timer);
   }, [modelLoaded, selectedProduct.id]);
 
-  // Device orientation & motion listeners with low-pass smoothing
+  // Device orientation & motion listeners — strictly SINGLE coordinate source
+  // (never mix relative `deviceorientation` with north-referenced `deviceorientationabsolute`)
   useEffect(() => {
     const updateSmoothedTilt = () => {
       const raw = computeNormalizedTiltDeg(
@@ -386,25 +406,62 @@ export function LiveARCamera({
       if (smoothedTiltRef.current === null) {
         smoothedTiltRef.current = raw;
       } else {
-        // Exponential moving average eliminates hand tremor
         smoothedTiltRef.current = smoothedTiltRef.current * 0.72 + raw * 0.28;
       }
     };
 
-    const handleOrientation = (e: DeviceOrientationEvent) => {
-      if (
-        typeof e.alpha === 'number' ||
-        typeof e.beta === 'number' ||
-        typeof e.gamma === 'number'
-      ) {
-        orientationRef.current = {
-          alpha: typeof e.alpha === 'number' ? e.alpha : orientationRef.current.alpha,
-          beta: typeof e.beta === 'number' ? e.beta : orientationRef.current.beta,
-          gamma: typeof e.gamma === 'number' ? e.gamma : orientationRef.current.gamma,
-        };
-        setNeedsMotionPermission(false);
-        updateSmoothedTilt();
+    const applyOrientation = (e: DeviceOrientationEvent) => {
+      const hasAlpha = typeof e.alpha === 'number' && Number.isFinite(e.alpha);
+      const hasBeta = typeof e.beta === 'number' && Number.isFinite(e.beta);
+      const hasGamma = typeof e.gamma === 'number' && Number.isFinite(e.gamma);
+      if (!hasAlpha && !hasBeta && !hasGamma) return;
+
+      const nextAlpha = hasAlpha ? e.alpha! : orientationRef.current.alpha;
+      const nextBeta = hasBeta ? e.beta! : orientationRef.current.beta;
+      const nextGamma = hasGamma ? e.gamma! : orientationRef.current.gamma;
+
+      orientationRef.current = {
+        alpha: nextAlpha,
+        beta: nextBeta,
+        gamma: nextGamma,
+      };
+
+      if (nextAlpha !== null && nextBeta !== null && nextGamma !== null) {
+        const nextBasis = computeDeviceToWorldBasis(nextAlpha, nextBeta, nextGamma);
+        const now = performance.now();
+        const prev = liveBasisRef.current;
+        const dt = now - lastOrientationTsRef.current;
+
+        // Spike rejection: ignore sudden indoor magnetometer glitches (> ~30 deg in < 90ms)
+        if (prev && dt > 0 && dt < 90) {
+          const dot =
+            prev.forward.x * nextBasis.forward.x +
+            prev.forward.y * nextBasis.forward.y +
+            prev.forward.z * nextBasis.forward.z;
+          if (dot < 0.86) {
+            return;
+          }
+        }
+
+        liveBasisRef.current = nextBasis;
+        lastOrientationTsRef.current = now;
       }
+
+      setNeedsMotionPermission(false);
+      updateSmoothedTilt();
+    };
+
+    const handleRelativeOrientation = (e: DeviceOrientationEvent) => {
+      if (typeof e.alpha === 'number' || typeof e.beta === 'number') {
+        hasRelativeOrientationRef.current = true;
+      }
+      applyOrientation(e);
+    };
+
+    const handleAbsoluteOrientation = (e: DeviceOrientationEvent) => {
+      // Ignore absolute stream whenever relative gyro stream is available to prevent ping-pong jumps
+      if (hasRelativeOrientationRef.current) return;
+      applyOrientation(e);
     };
 
     const handleMotion = (e: DeviceMotionEvent) => {
@@ -422,26 +479,26 @@ export function LiveARCamera({
       }
     };
 
-    window.addEventListener('deviceorientation', handleOrientation, { passive: true });
+    window.addEventListener('deviceorientation', handleRelativeOrientation, { passive: true });
     window.addEventListener(
       'deviceorientationabsolute' as keyof WindowEventMap,
-      handleOrientation as EventListener,
+      handleAbsoluteOrientation as EventListener,
       { passive: true }
     );
     window.addEventListener('devicemotion', handleMotion, { passive: true });
 
     return () => {
-      window.removeEventListener('deviceorientation', handleOrientation);
+      window.removeEventListener('deviceorientation', handleRelativeOrientation);
       window.removeEventListener(
         'deviceorientationabsolute' as keyof WindowEventMap,
-        handleOrientation as EventListener
+        handleAbsoluteOrientation as EventListener
       );
       window.removeEventListener('devicemotion', handleMotion);
     };
   }, []);
 
-  // 60fps World-Locked Floor Anchor Loop: keeps placed object STILL on the real-world floor spot
-  // by counter-shifting against phone yaw/pitch rotation (gyroscope) + floor optical flow
+  // 60fps World-Locked Floor Anchor Loop using gimbal-lock-free SO(3) pinhole projection.
+  // Optical flow runs ONLY as a fallback when no gyroscope is present (prevents double-counting/drift).
   useEffect(() => {
     if (cameraState !== 'active' || floorStage !== 'placed') {
       setOffscreenDir(null);
@@ -466,116 +523,118 @@ export function LiveARCamera({
         const isDraggingMove =
           gestureRef.current.mode === 'drag' && dragMode === 'move';
 
-        const { yaw, pitch } = extractCameraYawPitch(
-          orientationRef.current.alpha,
-          orientationRef.current.beta,
-          orientationRef.current.gamma
-        );
+        const basis = liveBasisRef.current;
 
         // If sensor started reporting slightly after placement, lazily initialize anchor once
-        if (anchorOrientationRef.current.yaw === null && yaw !== null) {
-          anchorOrientationRef.current.yaw = yaw;
+        if (anchorRayRef.current === null && basis !== null) {
+          anchorRayRef.current = {
+            x: basis.forward.x,
+            y: basis.forward.y,
+            z: basis.forward.z,
+          };
         }
-        if (anchorOrientationRef.current.pitch === null && pitch !== null) {
-          anchorOrientationRef.current.pitch = pitch;
-        }
 
-        const hasGyroYaw =
-          anchorOrientationRef.current.yaw !== null && yaw !== null;
-        const hasGyroPitch =
-          anchorOrientationRef.current.pitch !== null && pitch !== null;
-
-        let gyroXPct = 0;
-        let gyroYPct = 0;
-        let dYaw = 0;
-        let dPitch = 0;
-
+        const hasGyro = anchorRayRef.current !== null && basis !== null;
         const isLandscape = stage.clientWidth > stage.clientHeight;
-        // Realistic smartphone rear-camera effective field of view
-        const hFovDeg = isLandscape ? 64 : 46;
-        const vFovDeg = isLandscape ? 40 : 62;
+        // Conservative rear-camera effective FOV prevents overshoot when panning
+        const hFovDeg = isLandscape ? 68 : 58;
+        const vFovDeg = isLandscape ? 46 : 72;
+
+        let totalOffsetXPct = 0;
+        let totalOffsetYPct = 0;
+        let inFront = true;
 
         if (!isDraggingMove) {
-          if (hasGyroYaw) {
-            dYaw = wrapAngleDeg(yaw! - anchorOrientationRef.current.yaw!);
-            // Turning phone right decreases alpha -> dYaw < 0 -> fixed floor object shifts LEFT on screen
-            gyroXPct = (dYaw / hFovDeg) * 100;
-          }
-          if (hasGyroPitch) {
-            dPitch = pitch! - anchorOrientationRef.current.pitch!;
-            // Tilting phone up increases beta -> dPitch > 0 -> fixed floor object shifts DOWN on screen
-            gyroYPct = (dPitch / vFovDeg) * 100;
-          }
-
-          // Run lightweight SAD optical flow every ~66ms (~15fps) for shake & lateral shift stabilization
-          if (video && now - lastFlowTs >= 66) {
+          if (hasGyro) {
+            const proj = projectWorldRayToOffsetPct(
+              anchorRayRef.current!,
+              basis!,
+              hFovDeg,
+              vFovDeg
+            );
+            totalOffsetXPct = proj.dxPct;
+            totalOffsetYPct = proj.dyPct;
+            inFront = proj.inFront;
+          } else if (video && now - lastFlowTs >= 85) {
+            // Non-gyro fallback only (e.g., laptop webcam or denied iOS motion sensor)
             lastFlowTs = now;
-            const estX = placedPosRef.current.x + gyroXPct + opticalOffsetRef.current.xPct;
-            const estY = placedPosRef.current.y + gyroYPct + opticalOffsetRef.current.yPct;
+            const estX = placedPosRef.current.x + opticalOffsetRef.current.xPct;
+            const estY = placedPosRef.current.y + opticalOffsetRef.current.yPct;
 
-            if (estX > 10 && estX < 90 && estY > 25 && estY < 92) {
+            if (estX > 12 && estX < 88 && estY > 28 && estY < 90) {
               const shift = trackerRef.current?.estimateShiftPct(video, estX, estY);
               if (shift && (shift.dxPct !== 0 || shift.dyPct !== 0)) {
-                // Full weight when no gyro sensor is present; gentle lateral compensation when gyro is active
-                const wX = hasGyroYaw ? 0.22 : 1.0;
-                const wY = hasGyroPitch ? 0.18 : 1.0;
                 opticalOffsetRef.current.xPct = Math.max(
-                  -65,
-                  Math.min(65, opticalOffsetRef.current.xPct + shift.dxPct * wX)
+                  -45,
+                  Math.min(45, opticalOffsetRef.current.xPct + shift.dxPct * 0.75)
                 );
                 opticalOffsetRef.current.yPct = Math.max(
-                  -50,
-                  Math.min(50, opticalOffsetRef.current.yPct + shift.dyPct * wY)
+                  -35,
+                  Math.min(35, opticalOffsetRef.current.yPct + shift.dyPct * 0.75)
                 );
               }
             } else {
               trackerRef.current?.reset();
             }
+            totalOffsetXPct = opticalOffsetRef.current.xPct;
+            totalOffsetYPct = opticalOffsetRef.current.yPct;
+          } else if (!hasGyro) {
+            totalOffsetXPct = opticalOffsetRef.current.xPct;
+            totalOffsetYPct = opticalOffsetRef.current.yPct;
           }
         }
-
-        const totalOffsetXPct = isDraggingMove
-          ? 0
-          : gyroXPct + opticalOffsetRef.current.xPct;
-        const totalOffsetYPct = isDraggingMove
-          ? 0
-          : gyroYPct + opticalOffsetRef.current.yPct;
 
         currentWorldOffsetPctRef.current = {
           xPct: totalOffsetXPct,
           yPct: totalOffsetYPct,
         };
 
-        const targetXPx = (totalOffsetXPct / 100) * stage.clientWidth;
-        const targetYPx = (totalOffsetYPct / 100) * stage.clientHeight;
+        const rawTargetXPx = (totalOffsetXPct / 100) * stage.clientWidth;
+        const rawTargetYPx = (totalOffsetYPct / 100) * stage.clientHeight;
 
-        // Snappy exponential smoothing keeps model glued to floor with zero tremor
-        const alpha = isDraggingMove ? 0.9 : 0.45;
-        smoothedRenderPxRef.current.xPx +=
-          (targetXPx - smoothedRenderPxRef.current.xPx) * alpha;
-        smoothedRenderPxRef.current.yPx +=
-          (targetYPx - smoothedRenderPxRef.current.yPx) * alpha;
+        if (isDraggingMove) {
+          settledTargetPxRef.current.xPx = 0;
+          settledTargetPxRef.current.yPx = 0;
+          smoothedRenderPxRef.current.xPx = 0;
+          smoothedRenderPxRef.current.yPx = 0;
+        } else {
+          // Hysteresis deadzone: completely eliminates hand tremor when holding phone still
+          const deadzonePx = 4.0;
+          const distFromSettled = Math.hypot(
+            rawTargetXPx - settledTargetPxRef.current.xPx,
+            rawTargetYPx - settledTargetPxRef.current.yPx
+          );
+          if (distFromSettled > deadzonePx) {
+            // Pull settled target smoothly beyond the deadzone edge (no sudden jump)
+            const ratio = (distFromSettled - deadzonePx) / distFromSettled;
+            settledTargetPxRef.current.xPx +=
+              (rawTargetXPx - settledTargetPxRef.current.xPx) * ratio;
+            settledTargetPxRef.current.yPx +=
+              (rawTargetYPx - settledTargetPxRef.current.yPx) * ratio;
+          }
+
+          const errPx = Math.hypot(
+            settledTargetPxRef.current.xPx - smoothedRenderPxRef.current.xPx,
+            settledTargetPxRef.current.yPx - smoothedRenderPxRef.current.yPx
+          );
+          // Velocity-adaptive low-pass filter: rock-steady when still, responsive when panning
+          const alpha = errPx > 28 ? 0.36 : errPx > 10 ? 0.24 : 0.14;
+          smoothedRenderPxRef.current.xPx +=
+            (settledTargetPxRef.current.xPx - smoothedRenderPxRef.current.xPx) * alpha;
+          smoothedRenderPxRef.current.yPx +=
+            (settledTargetPxRef.current.yPx - smoothedRenderPxRef.current.yPx) * alpha;
+        }
 
         wrapper.style.transform = `translate3d(calc(-50% + ${smoothedRenderPxRef.current.xPx.toFixed(
           1
         )}px), calc(-74% + ${smoothedRenderPxRef.current.yPx.toFixed(1)}px), 0)`;
 
-        // Subtle 3D elevation & yaw perspective matching as user tilts/turns phone around placed piece
-        if (modelViewerRef.current && (hasGyroPitch || hasGyroYaw) && !isDraggingMove) {
-          const elev = Math.max(42, Math.min(86, 72 - dPitch * 0.45));
-          const orbitYaw = rotationDegRef.current + dYaw * 0.35;
-          modelViewerRef.current.setAttribute(
-            'camera-orbit',
-            `${orbitYaw.toFixed(1)}deg ${elev.toFixed(1)}deg auto`
-          );
-        }
-
-        // Check if placed object has panned off-screen so we can guide user back to it
+        // Show directional helper if user turns away from the locked floor spot
         const screenX = placedPosRef.current.x + totalOffsetXPct;
         const screenY = placedPosRef.current.y + totalOffsetYPct;
         let nextDir: 'left' | 'right' | 'below' | 'above' | null = null;
-        if (screenX < -10) nextDir = 'left';
-        else if (screenX > 110) nextDir = 'right';
+        if (!inFront || screenX < -12) nextDir = totalOffsetXPct >= 0 ? 'right' : 'left';
+        else if (screenX > 112) nextDir = 'right';
         else if (screenY > 118) nextDir = 'below';
         else if (screenY < 8) nextDir = 'above';
 
@@ -833,7 +892,7 @@ export function LiveARCamera({
       el.removeEventListener('load', onLoad);
       el.removeEventListener('error', onError);
     };
-  }, [selectedProduct.id]);
+  }, [selectedProduct.id, cameraState]);
 
   // Reframe right when model becomes visible on the floor
   useEffect(() => {
@@ -1378,47 +1437,49 @@ export function LiveARCamera({
             </div>
           )}
 
-        {/* Single Placed 3D Furniture Model anchored via 60fps world-lock translate3d */}
-        <div
-          ref={anchorWrapperRef}
-          className="absolute pointer-events-none will-change-transform"
-          style={{
-            left: `${placedPos.x}%`,
-            top: `${placedPos.y}%`,
-            width: `${effectiveSizePx}px`,
-            height: `${effectiveSizePx}px`,
-            transform: 'translate3d(-50%, -74%, 0)',
-            visibility: isPlacedAndVisible ? 'visible' : 'hidden',
-            opacity: isPlacedAndVisible ? 1 : 0,
-          }}
-        >
-          {/* Soft ambient contact shadow anchoring the piece on the real floor */}
-          {modelLoaded && isPlacedAndVisible && (
-            <div
-              className="absolute left-1/2 bottom-[16%] -translate-x-1/2 w-[74%] h-[18%] rounded-full bg-black/38 blur-md"
-              aria-hidden="true"
-            />
-          )}
+        {/* Single Placed 3D Furniture Model anchored via 60fps world-lock translate3d.
+            Mounted once camera is active so WebGL init never delays camera startup on phones.
+            `transform` is intentionally owned imperatively by anchorWrapperRef so React re-renders never reset position. */}
+        {cameraState === 'active' && (
+          <div
+            ref={anchorWrapperRef}
+            className="absolute pointer-events-none will-change-transform"
+            style={{
+              left: `${placedPos.x}%`,
+              top: `${placedPos.y}%`,
+              width: `${effectiveSizePx}px`,
+              height: `${effectiveSizePx}px`,
+              visibility: isPlacedAndVisible ? 'visible' : 'hidden',
+              opacity: isPlacedAndVisible ? 1 : 0,
+            }}
+          >
+            {/* Soft ambient contact shadow anchoring the piece on the real floor */}
+            {modelLoaded && isPlacedAndVisible && (
+              <div
+                className="absolute left-1/2 bottom-[16%] -translate-x-1/2 w-[74%] h-[18%] rounded-full bg-black/38 blur-md"
+                aria-hidden="true"
+              />
+            )}
 
-          <model-viewer
-            key={selectedProduct.id}
-            ref={modelViewerRef}
-            className="ar-live-model-viewer relative z-10"
-            src={selectedProduct.glbUrl}
-            ios-src={selectedProduct.usdzUrl}
-            alt={selectedProduct.name}
-            ar
-            ar-modes="webxr scene-viewer quick-look"
-            ar-placement="floor"
-            ar-scale="auto"
-            shadow-intensity="1.25"
-            shadow-softness="0.9"
-            environment-image="neutral"
-            tone-mapping="commerce"
-            camera-orbit={`${rotationDeg}deg 72deg auto`}
-            disable-tap
-            loading="eager"
-          />
+            <model-viewer
+              key={selectedProduct.id}
+              ref={modelViewerRef}
+              className="ar-live-model-viewer relative z-10"
+              src={selectedProduct.glbUrl}
+              ios-src={selectedProduct.usdzUrl}
+              alt={selectedProduct.name}
+              ar
+              ar-modes="webxr scene-viewer quick-look"
+              ar-placement="floor"
+              ar-scale="auto"
+              shadow-intensity="1.25"
+              shadow-softness="0.9"
+              environment-image="neutral"
+              tone-mapping="commerce"
+              camera-orbit={`${rotationDeg}deg 72deg auto`}
+              disable-tap
+              loading="eager"
+            />
 
           {/* Live progress pill if model is still downloading */}
           {!modelLoaded && isPlacedAndVisible && (
@@ -1439,6 +1500,7 @@ export function LiveARCamera({
             </div>
           )}
         </div>
+        )}
 
         {/* Camera Permission Denied / Unavailable Fallback */}
         {(cameraState === 'denied' || cameraState === 'unavailable') && (

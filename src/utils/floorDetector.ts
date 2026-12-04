@@ -251,29 +251,93 @@ export class OpticalFloorAnalyzer {
   }
 }
 
+export interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+export interface DeviceBasis {
+  /** World-space direction of device +X (screen right in portrait) */
+  right: Vec3;
+  /** World-space direction of device +Y (screen up in portrait) */
+  up: Vec3;
+  /** World-space direction of device -Z (rear camera forward optical axis) */
+  forward: Vec3;
+}
+
+const DEG_TO_RAD = Math.PI / 180;
+
 /**
- * Wraps an angle difference into [-180, 180] degrees to avoid 0/360 jump discontinuities.
+ * Computes orthonormal world-space camera basis vectors from W3C DeviceOrientationEvent
+ * (Z-X'-Y'' intrinsic Tait-Bryan angles: alpha, beta, gamma).
+ * Using SO(3) basis vectors completely eliminates Euler gimbal lock, 0/360 wrap jumps,
+ * and alpha/gamma coupling when the phone is tilted toward the floor.
  */
-export function wrapAngleDeg(delta: number): number {
-  let d = ((delta + 180) % 360 + 360) % 360 - 180;
-  if (d < -180) d += 360;
-  return d;
+export function computeDeviceToWorldBasis(
+  alphaDeg: number,
+  betaDeg: number,
+  gammaDeg: number
+): DeviceBasis {
+  const a = alphaDeg * DEG_TO_RAD;
+  const b = betaDeg * DEG_TO_RAD;
+  const g = gammaDeg * DEG_TO_RAD;
+
+  const cA = Math.cos(a);
+  const sA = Math.sin(a);
+  const cB = Math.cos(b);
+  const sB = Math.sin(b);
+  const cG = Math.cos(g);
+  const sG = Math.sin(g);
+
+  // Column 0 of R = Rz(a) Rx(b) Ry(g): device +X
+  const right: Vec3 = {
+    x: cA * cG - sA * sB * sG,
+    y: cG * sA + cA * sB * sG,
+    z: -cB * sG,
+  };
+
+  // Column 1 of R: device +Y
+  const up: Vec3 = {
+    x: -cB * sA,
+    y: cA * cB,
+    z: sB,
+  };
+
+  // Negative Column 2 of R: device -Z (rear camera optical axis into the room)
+  const forward: Vec3 = {
+    x: -(cA * sG + cG * sA * sB),
+    y: -(sA * sG - cA * cG * sB),
+    z: -(cB * cG),
+  };
+
+  return { right, up, forward };
 }
 
 /**
- * Computes screen-space angular motion (yaw, pitch) from W3C DeviceOrientationEvent
- * adjusted for portrait/landscape orientation.
- * - Turning phone RIGHT decreases yaw (so a fixed world object shifts LEFT on screen).
- * - Tilting phone UP increases pitch (so a fixed floor spot shifts DOWN on screen).
+ * Projects a world-space unit ray (captured when the furniture was placed) onto the
+ * live phone camera viewport using exact pinhole perspective math.
+ * Returns viewport percentage shift (dxPct, dyPct) from the original placed position.
  */
-export function extractCameraYawPitch(
-  alpha: number | null,
-  beta: number | null,
-  gamma: number | null
-): { yaw: number | null; pitch: number | null } {
-  if (beta === null && gamma === null && alpha === null) {
-    return { yaw: null, pitch: null };
-  }
+export function projectWorldRayToOffsetPct(
+  anchorWorldRay: Vec3,
+  liveBasis: DeviceBasis,
+  hFovDeg: number,
+  vFovDeg: number
+): { dxPct: number; dyPct: number; inFront: boolean } {
+  // Dot product projects anchor ray into live device coordinates (R^T * w)
+  const cx =
+    liveBasis.right.x * anchorWorldRay.x +
+    liveBasis.right.y * anchorWorldRay.y +
+    liveBasis.right.z * anchorWorldRay.z;
+  const cy =
+    liveBasis.up.x * anchorWorldRay.x +
+    liveBasis.up.y * anchorWorldRay.y +
+    liveBasis.up.z * anchorWorldRay.z;
+  const cz =
+    liveBasis.forward.x * anchorWorldRay.x +
+    liveBasis.forward.y * anchorWorldRay.y +
+    liveBasis.forward.z * anchorWorldRay.z;
 
   const screenAngle =
     typeof window !== 'undefined'
@@ -282,31 +346,38 @@ export function extractCameraYawPitch(
       : 0;
   const normAngle = ((screenAngle % 360) + 360) % 360;
 
-  let pitch: number | null = null;
-  if (normAngle === 90 && gamma !== null) {
-    pitch = gamma > 10 ? 90 + Math.min(90, gamma) : Math.abs(gamma);
-  } else if (normAngle === 270 && gamma !== null) {
-    pitch = gamma < -10 ? 90 + Math.min(90, Math.abs(gamma)) : Math.abs(gamma);
-  } else if (beta !== null) {
-    pitch = beta;
+  let sx = cx; // screen right (+)
+  let sy = -cy; // screen down (+)
+  if (normAngle === 90) {
+    sx = -cy;
+    sy = -cx;
+  } else if (normAngle === 270) {
+    sx = cy;
+    sy = cx;
+  } else if (normAngle === 180) {
+    sx = -cx;
+    sy = cy;
   }
 
-  // Use compass alpha for horizontal yaw when available
-  let yaw: number | null = alpha;
-  if (yaw !== null && pitch !== null) {
-    // When looking almost straight down, alpha stays well-defined; when passing vertical, clamp jitter
-    if (normAngle === 90) yaw = (alpha! - 90 + 360) % 360;
-    else if (normAngle === 270) yaw = (alpha! + 90) % 360;
-  }
+  const inFront = cz > 0.12;
+  const depth = Math.max(0.18, cz);
+  const tanHalfH = Math.tan((hFovDeg * 0.5) * DEG_TO_RAD);
+  const tanHalfV = Math.tan((vFovDeg * 0.5) * DEG_TO_RAD);
 
-  return { yaw, pitch };
+  // Perspective pinhole offset in % of viewport width/height (clamped safely when turned away)
+  const rawDxPct = ((sx / depth) / tanHalfH) * 50;
+  const rawDyPct = ((sy / depth) / tanHalfV) * 50;
+
+  return {
+    dxPct: Math.max(-180, Math.min(180, rawDxPct)),
+    dyPct: Math.max(-180, Math.min(180, rawDyPct)),
+    inFront,
+  };
 }
 
 /**
  * Lightweight grayscale SAD (Sum of Absolute Differences) optical flow tracker.
- * Tracks how much the actual floor image shifts between consecutive video frames
- * so the placed furniture stays anchored to the floor even during lateral movement
- * or on devices without full gyroscope sensors.
+ * Used ONLY as a fallback on devices without gyroscope sensors.
  */
 export class OpticalFloorTracker {
   private canvas: HTMLCanvasElement;
@@ -354,15 +425,14 @@ export class OpticalFloorTracker {
       return null;
     }
 
-    // Center search patch near the placed floor anchor (clamped safely inside frame)
-    const patchHalf = 8; // 17x17 patch
-    const searchR = 4; // search +-4 px (up to ~6-8% shift per tick)
+    const patchHalf = 8;
+    const searchR = 4;
     const margin = patchHalf + searchR + 1;
 
     const cx = Math.max(margin, Math.min(this.w - 1 - margin, Math.round((anchorXPct / 100) * this.w)));
     const cy = Math.max(margin, Math.min(this.h - 1 - margin, Math.round((anchorYPct / 100) * this.h)));
 
-    // Verify patch has enough texture contrast to avoid false drift on blank white floors
+    // Require strong texture contrast to prevent false drift on plain floors
     let minV = 255;
     let maxV = 0;
     for (let py = -patchHalf; py <= patchHalf; py += 2) {
@@ -374,7 +444,7 @@ export class OpticalFloorTracker {
       }
     }
 
-    if (maxV - minV < 14) {
+    if (maxV - minV < 24) {
       this.prev.set(this.curr);
       return null;
     }
@@ -405,8 +475,8 @@ export class OpticalFloorTracker {
 
     this.prev.set(this.curr);
 
-    // Require clear match improvement over zero-shift to reject sensor noise jitter
-    if (bestSad > zeroSad * 0.86 || (bestDx === 0 && bestDy === 0)) {
+    // Strict match improvement threshold eliminates jitter and slow runaway drift
+    if (bestSad > zeroSad * 0.72 || (bestDx === 0 && bestDy === 0)) {
       return { dxPct: 0, dyPct: 0 };
     }
 
