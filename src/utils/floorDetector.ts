@@ -252,6 +252,172 @@ export class OpticalFloorAnalyzer {
 }
 
 /**
+ * Wraps an angle difference into [-180, 180] degrees to avoid 0/360 jump discontinuities.
+ */
+export function wrapAngleDeg(delta: number): number {
+  let d = ((delta + 180) % 360 + 360) % 360 - 180;
+  if (d < -180) d += 360;
+  return d;
+}
+
+/**
+ * Computes screen-space angular motion (yaw, pitch) from W3C DeviceOrientationEvent
+ * adjusted for portrait/landscape orientation.
+ * - Turning phone RIGHT decreases yaw (so a fixed world object shifts LEFT on screen).
+ * - Tilting phone UP increases pitch (so a fixed floor spot shifts DOWN on screen).
+ */
+export function extractCameraYawPitch(
+  alpha: number | null,
+  beta: number | null,
+  gamma: number | null
+): { yaw: number | null; pitch: number | null } {
+  if (beta === null && gamma === null && alpha === null) {
+    return { yaw: null, pitch: null };
+  }
+
+  const screenAngle =
+    typeof window !== 'undefined'
+      ? (window.screen?.orientation?.angle ??
+          (window.innerWidth > window.innerHeight ? 90 : 0))
+      : 0;
+  const normAngle = ((screenAngle % 360) + 360) % 360;
+
+  let pitch: number | null = null;
+  if (normAngle === 90 && gamma !== null) {
+    pitch = gamma > 10 ? 90 + Math.min(90, gamma) : Math.abs(gamma);
+  } else if (normAngle === 270 && gamma !== null) {
+    pitch = gamma < -10 ? 90 + Math.min(90, Math.abs(gamma)) : Math.abs(gamma);
+  } else if (beta !== null) {
+    pitch = beta;
+  }
+
+  // Use compass alpha for horizontal yaw when available
+  let yaw: number | null = alpha;
+  if (yaw !== null && pitch !== null) {
+    // When looking almost straight down, alpha stays well-defined; when passing vertical, clamp jitter
+    if (normAngle === 90) yaw = (alpha! - 90 + 360) % 360;
+    else if (normAngle === 270) yaw = (alpha! + 90) % 360;
+  }
+
+  return { yaw, pitch };
+}
+
+/**
+ * Lightweight grayscale SAD (Sum of Absolute Differences) optical flow tracker.
+ * Tracks how much the actual floor image shifts between consecutive video frames
+ * so the placed furniture stays anchored to the floor even during lateral movement
+ * or on devices without full gyroscope sensors.
+ */
+export class OpticalFloorTracker {
+  private canvas: HTMLCanvasElement;
+  private ctx: CanvasRenderingContext2D | null;
+  private prev: Uint8Array;
+  private curr: Uint8Array;
+  private hasPrev = false;
+  private readonly w = 64;
+  private readonly h = 48;
+
+  constructor() {
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.w;
+    this.canvas.height = this.h;
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+    this.prev = new Uint8Array(this.w * this.h);
+    this.curr = new Uint8Array(this.w * this.h);
+  }
+
+  reset(): void {
+    this.hasPrev = false;
+  }
+
+  /**
+   * Returns estimated floor shift in viewport percentage units (dxPct, dyPct)
+   * since the previous call, or null if confidence is low / frame unavailable.
+   */
+  estimateShiftPct(
+    video: HTMLVideoElement,
+    anchorXPct: number,
+    anchorYPct: number
+  ): { dxPct: number; dyPct: number } | null {
+    if (!this.ctx || video.readyState < 2 || video.videoWidth === 0) return null;
+
+    this.ctx.drawImage(video, 0, 0, this.w, this.h);
+    const data = this.ctx.getImageData(0, 0, this.w, this.h).data;
+
+    for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+      this.curr[p] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+    }
+
+    if (!this.hasPrev) {
+      this.prev.set(this.curr);
+      this.hasPrev = true;
+      return null;
+    }
+
+    // Center search patch near the placed floor anchor (clamped safely inside frame)
+    const patchHalf = 8; // 17x17 patch
+    const searchR = 4; // search +-4 px (up to ~6-8% shift per tick)
+    const margin = patchHalf + searchR + 1;
+
+    const cx = Math.max(margin, Math.min(this.w - 1 - margin, Math.round((anchorXPct / 100) * this.w)));
+    const cy = Math.max(margin, Math.min(this.h - 1 - margin, Math.round((anchorYPct / 100) * this.h)));
+
+    // Verify patch has enough texture contrast to avoid false drift on blank white floors
+    let minV = 255;
+    let maxV = 0;
+    for (let py = -patchHalf; py <= patchHalf; py += 2) {
+      const row = (cy + py) * this.w;
+      for (let px = -patchHalf; px <= patchHalf; px += 2) {
+        const v = this.prev[row + cx + px];
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+
+    if (maxV - minV < 14) {
+      this.prev.set(this.curr);
+      return null;
+    }
+
+    let bestDx = 0;
+    let bestDy = 0;
+    let bestSad = Infinity;
+    let zeroSad = Infinity;
+
+    for (let dy = -searchR; dy <= searchR; dy++) {
+      for (let dx = -searchR; dx <= searchR; dx++) {
+        let sad = 0;
+        for (let py = -patchHalf; py <= patchHalf; py += 2) {
+          const prevRow = (cy + py) * this.w;
+          const currRow = (cy + py + dy) * this.w;
+          for (let px = -patchHalf; px <= patchHalf; px += 2) {
+            sad += Math.abs(this.prev[prevRow + cx + px] - this.curr[currRow + cx + px + dx]);
+          }
+        }
+        if (dx === 0 && dy === 0) zeroSad = sad;
+        if (sad < bestSad) {
+          bestSad = sad;
+          bestDx = dx;
+          bestDy = dy;
+        }
+      }
+    }
+
+    this.prev.set(this.curr);
+
+    // Require clear match improvement over zero-shift to reject sensor noise jitter
+    if (bestSad > zeroSad * 0.86 || (bestDx === 0 && bestDy === 0)) {
+      return { dxPct: 0, dyPct: 0 };
+    }
+
+    return {
+      dxPct: (bestDx / this.w) * 100,
+      dyPct: (bestDy / this.h) * 100,
+    };
+  }
+}
+
+/**
  * Triggers a light, non-intrusive haptic tick on Android browsers that support Vibration API.
  */
 export function triggerHaptic(durationMs = 12): void {
