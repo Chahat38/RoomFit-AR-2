@@ -13,19 +13,11 @@ import {
 } from './data/products';
 import {
   detectDeviceCapabilities,
+  getInitialDeviceCapabilities,
   type DeviceCapabilities,
 } from './utils/device';
 
 const ONBOARDING_STORAGE_KEY = 'roomfit_ar_onboarding_seen_v1';
-
-const DEFAULT_CAPABILITIES: DeviceCapabilities = {
-  isIOS: false,
-  isAndroid: false,
-  isMobile: false,
-  isDesktop: true,
-  isSecureContext: true,
-  hasWebXRSupport: false,
-};
 
 type ViewMode = 'live-ar' | 'catalog' | 'product';
 
@@ -49,8 +41,10 @@ export default function App() {
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<'All' | FurnitureCategory>('All');
-  const [capabilities, setCapabilities] = useState<DeviceCapabilities>(DEFAULT_CAPABILITIES);
-  const [isCatalogReady, setIsCatalogReady] = useState(false);
+  const [capabilities, setCapabilities] = useState<DeviceCapabilities>(() =>
+    getInitialDeviceCapabilities()
+  );
+  const [isCatalogReady, setIsCatalogReady] = useState(true);
 
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showDesktopQRModal, setShowDesktopQRModal] = useState(false);
@@ -296,7 +290,7 @@ export default function App() {
 
             {/* Category Filter Controls (minimum 44px touch targets) */}
             <section aria-label="Furniture categories">
-              <div className="flex items-center gap-2 overflow-x-auto pb-1 -mx-4 px-4 sm:mx-0 sm:px-0 sm:flex-wrap">
+              <div className="flex items-center gap-2 overflow-x-auto scrollbar-none pb-1 -mx-4 px-4 sm:mx-0 sm:px-0 sm:flex-wrap">
                 {FURNITURE_CATEGORIES.map((category) => {
                   const isActive = activeCategory === category;
                   return (

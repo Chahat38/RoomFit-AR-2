@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
   Camera,
   Check,
   Compass,
   Grid,
   HelpCircle,
+  Loader2,
   Move,
   RefreshCw,
   RotateCcw,
@@ -27,6 +29,15 @@ import type {
   ModelViewerProgressEvent,
 } from '../types/model-viewer';
 import type { DeviceCapabilities } from '../utils/device';
+import {
+  classifyFloorPitch,
+  computeNormalizedTiltDeg,
+  getReticlePerspectiveAngle,
+  OpticalFloorAnalyzer,
+  triggerHaptic,
+  type PitchStatus,
+  type TrackedFeatureDot,
+} from '../utils/floorDetector';
 
 interface LiveARCameraProps {
   initialProduct?: Product | null;
@@ -38,14 +49,6 @@ interface LiveARCameraProps {
 
 type FloorStage = 'initializing' | 'scanning' | 'floor-detected' | 'placed';
 type CameraState = 'requesting' | 'active' | 'denied' | 'unavailable';
-type PitchStatus = 'unknown' | 'floor-angle' | 'too-high' | 'too-flat';
-
-interface TrackedFeatureDot {
-  id: number;
-  x: number;
-  y: number;
-  strength: number;
-}
 
 interface TouchGestureState {
   mode: 'none' | 'drag' | 'pinch-rotate';
@@ -57,51 +60,7 @@ interface TouchGestureState {
   startDist: number;
   startRotation: number;
   startScale: number;
-}
-
-/**
- * Evaluates whether the rear camera is aimed toward the floor.
- * During scanning, requires downward floor tilt (beta 10..70 deg).
- * After placement, allows comfortable room viewing up to 84 deg while hiding if aimed at ceiling/sky.
- */
-function evaluateFloorPitch(
-  beta: number | null,
-  gamma: number | null,
-  gravityZRatio: number | null,
-  isPlaced: boolean
-): PitchStatus {
-  if (beta === null && gamma === null && gravityZRatio === null) {
-    return 'unknown';
-  }
-
-  const maxPitchDeg = isPlaced ? 84 : 70;
-  const minGravityRatio = isPlaced ? 0.1 : 0.3;
-
-  const isLandscape =
-    typeof window !== 'undefined' && window.innerWidth > window.innerHeight;
-
-  if (isLandscape && gamma !== null) {
-    const absGamma = Math.abs(gamma);
-    if (absGamma > maxPitchDeg) return 'too-high';
-    if (absGamma < 8) return 'too-flat';
-    if (gravityZRatio !== null && gravityZRatio < minGravityRatio) return 'too-high';
-    return 'floor-angle';
-  }
-
-  if (beta !== null) {
-    if (beta > maxPitchDeg || beta < -5) return 'too-high';
-    if (beta < 8) return 'too-flat';
-    if (gravityZRatio !== null && gravityZRatio < minGravityRatio) return 'too-high';
-    return 'floor-angle';
-  }
-
-  if (gravityZRatio !== null) {
-    if (gravityZRatio < minGravityRatio) return 'too-high';
-    if (gravityZRatio > 0.99) return 'too-flat';
-    return 'floor-angle';
-  }
-
-  return 'unknown';
+  moved: boolean;
 }
 
 export function LiveARCamera({
@@ -112,11 +71,11 @@ export function LiveARCamera({
   onOpenOnboarding,
 }: LiveARCameraProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const analyzerRef = useRef<OpticalFloorAnalyzer | null>(null);
   const modelViewerRef = useRef<ModelViewerElement | null>(null);
   const stageAreaRef = useRef<HTMLDivElement | null>(null);
-  const prevFrameSampleRef = useRef<Uint8ClampedArray | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
   const [selectedProduct, setSelectedProduct] = useState<Product>(
     initialProduct ?? PRODUCTS[0]
@@ -127,23 +86,25 @@ export function LiveARCamera({
   const [floorStage, setFloorStage] = useState<FloorStage>('initializing');
   const [scanProgress, setScanProgress] = useState<number>(0);
   const [scanHint, setScanHint] = useState<string>(
-    'Point your camera at the floor and move your phone slowly'
+    'Point your camera at the floor and move slowly'
   );
   const [featureDots, setFeatureDots] = useState<TrackedFeatureDot[]>([]);
   const [needsMotionPermission, setNeedsMotionPermission] = useState<boolean>(false);
   const [floorVisibleWhilePlaced, setFloorVisibleWhilePlaced] = useState<boolean>(true);
   const [pitchStatus, setPitchStatus] = useState<PitchStatus>('unknown');
+  const [reticleTiltDeg, setReticleTiltDeg] = useState<number>(60);
 
   const [reticlePoint, setReticlePoint] = useState<{ x: number; y: number }>({
     x: 50,
-    y: 68,
+    y: 67,
   });
 
-  // Placed furniture transform state
-  const [placedPos, setPlacedPos] = useState<{ x: number; y: number }>({ x: 50, y: 68 });
-  const [rotationDeg, setRotationDeg] = useState<number>(25);
+  // Single active placed furniture state
+  const [placedPos, setPlacedPos] = useState<{ x: number; y: number }>({ x: 50, y: 67 });
+  const [rotationDeg, setRotationDeg] = useState<number>(22);
   const [userScale, setUserScale] = useState<number>(1);
   const [dragMode, setDragMode] = useState<'move' | 'rotate'>('move');
+  const [placementTick, setPlacementTick] = useState<number>(0);
 
   const [variants, setVariants] = useState<string[]>([]);
   const [selectedVariant, setSelectedVariant] = useState<string | null>(null);
@@ -153,34 +114,62 @@ export function LiveARCamera({
   const [canActivateNativeAR, setCanActivateNativeAR] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  // Sync external initialProduct prop if changed via deep link
+  useEffect(() => {
+    if (initialProduct && initialProduct.id !== selectedProduct.id) {
+      setSelectedProduct(initialProduct);
+    }
+  }, [initialProduct, selectedProduct.id]);
+
+  // Sensor refs (updated at sensor rate without triggering React re-renders)
   const orientationRef = useRef<{ beta: number | null; gamma: number | null }>({
     beta: null,
     gamma: null,
   });
-  const gravityZRatioRef = useRef<number | null>(null);
+  const accRef = useRef<{ x: number; y: number; z: number } | null>(null);
+  const smoothedTiltRef = useRef<number | null>(null);
+  const prevPitchStatusRef = useRef<PitchStatus>('unknown');
+  const outOfViewSinceRef = useRef<number | null>(null);
+
   const gestureRef = useRef<TouchGestureState>({
     mode: 'none',
     startX: 0,
     startY: 0,
     startPosX: 50,
-    startPosY: 68,
+    startPosY: 67,
     startAngle: 0,
     startDist: 1,
-    startRotation: 25,
+    startRotation: 22,
     startScale: 1,
+    moved: false,
   });
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    window.setTimeout(() => {
-      setToastMessage((prev) => (prev === msg ? null : prev));
-    }, 2400);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
   }, []);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
     }
   }, []);
 
@@ -216,9 +205,7 @@ export function LiveARCamera({
 
     if (!capabilities.isSecureContext) {
       setCameraState('unavailable');
-      setCameraError(
-        'HTTPS is required to open your back camera and detect the floor.'
-      );
+      setCameraError('HTTPS is required to open your back camera and detect the floor.');
       return;
     }
 
@@ -230,6 +217,7 @@ export function LiveARCamera({
       return;
     }
 
+    // Check whether iOS requires an explicit tap to unlock tilt sensors
     const DeviceOrientationEvt = window.DeviceOrientationEvent as unknown as {
       requestPermission?: () => Promise<'granted' | 'denied'>;
     };
@@ -243,11 +231,13 @@ export function LiveARCamera({
     try {
       let stream: MediaStream;
       try {
+        // 720p @ 30fps starts fast, stays crisp on phone screens, and prevents overheating
         stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { exact: 'environment' },
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30, max: 30 },
           },
           audio: false,
         });
@@ -268,10 +258,10 @@ export function LiveARCamera({
         await videoRef.current.play().catch(() => undefined);
       }
 
-      prevFrameSampleRef.current = null;
+      analyzerRef.current?.reset();
       setCameraState('active');
       setFloorStage((prev) => (prev === 'placed' ? 'placed' : 'scanning'));
-      setScanProgress(0);
+      setScanProgress((prev) => (prev === 100 ? 100 : 0));
       setFeatureDots([]);
     } catch (err) {
       const errorName = err instanceof DOMException ? err.name : '';
@@ -294,6 +284,7 @@ export function LiveARCamera({
     }
   }, [capabilities.isSecureContext, requestMotionPermission, stopCamera]);
 
+  // Launch back camera on mount & clean up on unmount
   useEffect(() => {
     startBackCamera();
     return () => {
@@ -301,14 +292,65 @@ export function LiveARCamera({
     };
   }, [startBackCamera, stopCamera]);
 
+  // Automatically restore camera stream when returning from background / iOS Quick Look / WebXR
   useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        const track = streamRef.current?.getVideoTracks()[0];
+        if (!track || track.readyState === 'ended') {
+          startBackCamera();
+        } else if (videoRef.current?.paused) {
+          videoRef.current.play().catch(() => undefined);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [startBackCamera]);
+
+  // Background idle pre-warming for lightweight local models so switching feels instant
+  useEffect(() => {
+    if (!modelLoaded) return;
+    const timer = window.setTimeout(() => {
+      const lightweight = PRODUCTS.filter(
+        (p) =>
+          p.id !== selectedProduct.id &&
+          (p.glbUrl.includes('oak-dining-table') ||
+            p.glbUrl.includes('walnut-platform-bed') ||
+            p.glbUrl.includes('walnut-bookshelf'))
+      );
+      lightweight.forEach((p) => {
+        fetch(p.glbUrl, { priority: 'low' } as RequestInit).catch(() => undefined);
+      });
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [modelLoaded, selectedProduct.id]);
+
+  // Device orientation & motion listeners with low-pass smoothing
+  useEffect(() => {
+    const updateSmoothedTilt = () => {
+      const raw = computeNormalizedTiltDeg(
+        orientationRef.current.beta,
+        orientationRef.current.gamma,
+        accRef.current
+      );
+      if (raw === null) return;
+      if (smoothedTiltRef.current === null) {
+        smoothedTiltRef.current = raw;
+      } else {
+        // Exponential moving average eliminates hand tremor
+        smoothedTiltRef.current = smoothedTiltRef.current * 0.72 + raw * 0.28;
+      }
+    };
+
     const handleOrientation = (e: DeviceOrientationEvent) => {
       if (typeof e.beta === 'number' || typeof e.gamma === 'number') {
         orientationRef.current = {
-          beta: typeof e.beta === 'number' ? e.beta : null,
-          gamma: typeof e.gamma === 'number' ? e.gamma : null,
+          beta: typeof e.beta === 'number' ? e.beta : orientationRef.current.beta,
+          gamma: typeof e.gamma === 'number' ? e.gamma : orientationRef.current.gamma,
         };
         setNeedsMotionPermission(false);
+        updateSmoothedTilt();
       }
     };
 
@@ -320,20 +362,21 @@ export function LiveARCamera({
         typeof acc.y === 'number' &&
         typeof acc.z === 'number'
       ) {
-        const mag = Math.hypot(acc.x, acc.y, acc.z);
-        if (mag > 4) {
-          gravityZRatioRef.current = Math.abs(acc.z) / mag;
-          setNeedsMotionPermission(false);
+        accRef.current = { x: acc.x, y: acc.y, z: acc.z };
+        if (orientationRef.current.beta === null) {
+          updateSmoothedTilt();
         }
       }
     };
 
-    window.addEventListener('deviceorientation', handleOrientation);
+    window.addEventListener('deviceorientation', handleOrientation, { passive: true });
     window.addEventListener(
       'deviceorientationabsolute' as keyof WindowEventMap,
-      handleOrientation as EventListener
+      handleOrientation as EventListener,
+      { passive: true }
     );
-    window.addEventListener('devicemotion', handleMotion);
+    window.addEventListener('devicemotion', handleMotion, { passive: true });
+
     return () => {
       window.removeEventListener('deviceorientation', handleOrientation);
       window.removeEventListener(
@@ -344,37 +387,71 @@ export function LiveARCamera({
     };
   }, []);
 
-  // Continuous Floor Plane Verification Loop
+  // Core Floor Plane Detection & Verification Loop
   useEffect(() => {
     if (cameraState !== 'active' || floorStage === 'initializing') {
       return;
     }
 
-    const canvas = analysisCanvasRef.current ?? document.createElement('canvas');
-    analysisCanvasRef.current = canvas;
-    const W = 72;
-    const H = 54;
-    canvas.width = W;
-    canvas.height = H;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!analyzerRef.current) {
+      analyzerRef.current = new OpticalFloorAnalyzer();
+    }
+    const analyzer = analyzerRef.current;
 
     let progress = floorStage === 'floor-detected' || floorStage === 'placed' ? 100 : 0;
-    let steadySweepTicks = 0;
+    let steadyTicks = 0;
+    let lastShownProgress = progress;
+    let lastShownHint = '';
+    let lastReticleAngle = 60;
+
+    const pushProgress = (next: number) => {
+      const rounded = Math.round(next);
+      if (rounded !== lastShownProgress) {
+        lastShownProgress = rounded;
+        setScanProgress(rounded);
+      }
+    };
+
+    const pushHint = (next: string) => {
+      if (next !== lastShownHint) {
+        lastShownHint = next;
+        setScanHint(next);
+      }
+    };
 
     const interval = window.setInterval(() => {
       const isPlaced = floorStage === 'placed';
-      const currentPitch = evaluateFloorPitch(
-        orientationRef.current.beta,
-        orientationRef.current.gamma,
-        gravityZRatioRef.current,
-        isPlaced
+      const pitch = classifyFloorPitch(
+        smoothedTiltRef.current,
+        isPlaced,
+        prevPitchStatusRef.current
       );
-      setPitchStatus(currentPitch);
 
+      if (pitch.status !== prevPitchStatusRef.current) {
+        prevPitchStatusRef.current = pitch.status;
+        setPitchStatus(pitch.status);
+      }
+
+      // Smoothly update perspective angle of the floor reticle to match phone tilt
+      if (!isPlaced && pitch.tiltDeg !== null) {
+        const angle = getReticlePerspectiveAngle(pitch.tiltDeg);
+        if (Math.abs(angle - lastReticleAngle) >= 2) {
+          lastReticleAngle = angle;
+          setReticleTiltDeg(angle);
+        }
+      }
+
+      // Post-placement mid-air watchdog with 480ms grace period to avoid flicker
       if (isPlaced) {
-        if (currentPitch === 'too-high') {
-          setFloorVisibleWhilePlaced(false);
+        if (pitch.status === 'too-high') {
+          const now = performance.now();
+          if (outOfViewSinceRef.current === null) {
+            outOfViewSinceRef.current = now;
+          } else if (now - outOfViewSinceRef.current >= 480) {
+            setFloorVisibleWhilePlaced(false);
+          }
         } else {
+          outOfViewSinceRef.current = null;
           setFloorVisibleWhilePlaced(true);
         }
         return;
@@ -382,28 +459,30 @@ export function LiveARCamera({
 
       if (needsMotionPermission) {
         progress = 0;
-        setScanProgress(0);
-        setScanHint('Tap "Enable Floor Sensor" so we can verify the floor angle');
+        steadyTicks = 0;
+        pushProgress(0);
+        pushHint('Tap "Enable Floor Sensor" to lock onto the floor');
         return;
       }
 
-      if (currentPitch === 'too-high') {
-        steadySweepTicks = 0;
-        progress = 0;
-        setScanProgress(0);
+      // Strictly reject mid-air, wall, or ceiling angles
+      if (pitch.status === 'too-high') {
+        progress = Math.max(0, progress - 45);
+        steadyTicks = 0;
+        pushProgress(progress);
         setFeatureDots([]);
-        setScanHint('Point your camera down at the floor (not in the air)');
+        pushHint('Tilt your phone down toward the floor');
         if (floorStage === 'floor-detected') {
           setFloorStage('scanning');
         }
         return;
       }
 
-      if (currentPitch === 'too-flat') {
-        steadySweepTicks = 0;
-        progress = Math.max(0, progress - 25);
-        setScanProgress(progress);
-        setScanHint('Step back and aim across the floor');
+      if (pitch.status === 'too-flat') {
+        progress = Math.max(0, progress - 24);
+        steadyTicks = 0;
+        pushProgress(progress);
+        pushHint('Angle phone slightly forward across the floor');
         if (floorStage === 'floor-detected') {
           setFloorStage('scanning');
         }
@@ -411,156 +490,97 @@ export function LiveARCamera({
       }
 
       const video = videoRef.current;
-      if (!video || video.readyState < 2 || !ctx) return;
+      if (!video) return;
 
-      ctx.drawImage(video, 0, 0, W, H);
+      const hasSensor = pitch.status !== 'unknown';
+      const analysis = analyzer.analyze(video, hasSensor);
+      if (!analysis) return;
 
-      const upperFrame = ctx.getImageData(8, 2, 56, 14).data;
-      let upperLumaSum = 0;
-      for (let i = 0; i < upperFrame.length; i += 4) {
-        upperLumaSum +=
-          0.299 * upperFrame[i] + 0.587 * upperFrame[i + 1] + 0.114 * upperFrame[i + 2];
-      }
-      const upperLuma = upperLumaSum / (upperFrame.length / 4);
-
-      const roiX = 6;
-      const roiY = 27;
-      const roiW = 60;
-      const roiH = 24;
-      const frame = ctx.getImageData(roiX, roiY, roiW, roiH).data;
-
-      const prev = prevFrameSampleRef.current;
-      let totalLuma = 0;
-      let totalMotion = 0;
-
-      const zoneEdge = new Float32Array(6);
-      const zoneCount = new Int32Array(6);
-
-      for (let py = 0; py < roiH; py++) {
-        for (let px = 0; px < roiW; px++) {
-          const i = (py * roiW + px) * 4;
-          const luma =
-            0.299 * frame[i] + 0.587 * frame[i + 1] + 0.114 * frame[i + 2];
-          totalLuma += luma;
-
-          if (px > 0) {
-            const leftIdx = i - 4;
-            const leftLuma =
-              0.299 * frame[leftIdx] +
-              0.587 * frame[leftIdx + 1] +
-              0.114 * frame[leftIdx + 2];
-            const col = Math.min(2, Math.floor((px / roiW) * 3));
-            const row = Math.min(1, Math.floor((py / roiH) * 2));
-            const z = row * 3 + col;
-            zoneEdge[z] += Math.abs(luma - leftLuma);
-            zoneCount[z] += 1;
-          }
-
-          if (prev && prev.length === frame.length) {
-            const prevLuma =
-              0.299 * frame[i] + 0.587 * frame[i + 1] + 0.114 * frame[i + 2];
-            totalMotion += Math.abs(luma - prevLuma);
-          }
-        }
-      }
-
-      prevFrameSampleRef.current = new Uint8ClampedArray(frame);
-
-      const pixelCount = roiW * roiH;
-      const avgLuma = totalLuma / pixelCount;
-      const avgMotion = prev ? totalMotion / pixelCount : 0;
-
-      if (avgLuma < 18) {
-        steadySweepTicks = 0;
+      if (analysis.isTooDark) {
         progress = 0;
-        setScanProgress(0);
+        steadyTicks = 0;
+        pushProgress(0);
         setFeatureDots([]);
-        setScanHint('Too dark — point your camera at a well-lit floor');
+        pushHint('Too dark — aim at a brighter area of the floor');
         if (floorStage === 'floor-detected') setFloorStage('scanning');
         return;
       }
 
-      if (currentPitch === 'unknown' && upperLuma > 225 && avgLuma < 110) {
-        steadySweepTicks = 0;
+      if (analysis.isLookingAtSkyOrLight) {
         progress = 0;
-        setScanProgress(0);
+        steadyTicks = 0;
+        pushProgress(0);
         setFeatureDots([]);
-        setScanHint('Point your camera down at the floor (not bright lights or sky)');
+        pushHint('Point camera down at the floor (not lights or sky)');
         if (floorStage === 'floor-detected') setFloorStage('scanning');
         return;
       }
 
-      const detectedDots: TrackedFeatureDot[] = [];
-      let activeZones = 0;
-      let totalEdge = 0;
+      setFeatureDots(analysis.dots);
 
-      for (let z = 0; z < 6; z++) {
-        const edgeAvg = zoneCount[z] > 0 ? zoneEdge[z] / zoneCount[z] : 0;
-        totalEdge += edgeAvg;
-        if (edgeAvg >= 0.55) {
-          activeZones += 1;
-          const col = z % 3;
-          const row = Math.floor(z / 3);
-          detectedDots.push({
-            id: z,
-            x: 24 + col * 26,
-            y: 55 + row * 16,
-            strength: Math.min(1, edgeAvg / 6),
-          });
-        }
-      }
-
-      const avgEdge = totalEdge / 6;
-      setFeatureDots(detectedDots);
-
+      // Already locked onto floor: hold lock reliably unless camera goes blank/dark/tilted up
       if (floorStage === 'floor-detected') {
-        if (activeZones < 1 && avgEdge < 0.4) {
-          progress = 55;
-          setScanProgress(55);
+        if (!hasSensor && analysis.activeZones < 1 && analysis.avgEdge < 0.3) {
+          progress = 50;
+          pushProgress(50);
           setFloorStage('scanning');
-          setScanHint('Floor lost — point your camera at the floor');
+          pushHint('Point your camera at the floor and move slowly');
         } else {
-          setScanHint('Floor detected, tap on the floor to place');
+          pushHint('Floor detected, tap to place');
         }
         return;
       }
 
-      if (activeZones < 2 && avgEdge < 0.5) {
-        steadySweepTicks = 0;
+      // If camera is shaking violently, ask for a slower sweep
+      if (analysis.avgMotion > 36) {
         progress = Math.max(0, progress - 6);
-        setScanProgress(progress);
-        setScanHint('Point your camera at the floor and move your phone slowly');
+        pushProgress(progress);
+        pushHint('Move your phone a little more slowly');
         return;
       }
 
-      if (avgMotion > 38) {
-        progress = Math.max(0, progress - 5);
-        setScanProgress(progress);
-        setScanHint('Move your phone a little more slowly over the floor');
+      // When tilt sensor confirms downward floor angle, even smooth marble/vinyl floors pass!
+      const surfaceValid =
+        analysis.activeZones >= 2 ||
+        analysis.avgEdge >= 0.42 ||
+        (hasSensor && pitch.status === 'floor-angle' && analysis.avgLuma >= 28);
+
+      if (!surfaceValid) {
+        steadyTicks = 0;
+        progress = Math.max(0, progress - 8);
+        pushProgress(progress);
+        pushHint('Point your camera at the floor and move slowly');
         return;
       }
 
-      steadySweepTicks += 1;
-      const hasSweepMotion = avgMotion >= 0.15;
-      const gain = hasSweepMotion ? 32 : 22;
+      steadyTicks += 1;
+      const hasGentleSweep = analysis.avgMotion >= 0.2 && analysis.avgMotion <= 18;
+      const gain =
+        hasSensor && hasGentleSweep
+          ? 34
+          : hasGentleSweep || analysis.activeZones >= 4
+          ? 28
+          : 20;
+
       progress = Math.min(100, progress + gain);
-      setScanProgress(progress);
-      setScanHint(
-        progress < 75
-          ? 'Point your camera at the floor and move your phone slowly'
+      pushProgress(progress);
+      pushHint(
+        progress < 72
+          ? 'Point your camera at the floor and move slowly'
           : 'Locking onto floor...'
       );
 
-      if (progress >= 100 && steadySweepTicks >= 2) {
+      if (progress >= 100 && steadyTicks >= 2) {
+        triggerHaptic(18);
         setFloorStage('floor-detected');
-        setScanHint('Floor detected, tap on the floor to place');
+        pushHint('Floor detected, tap to place');
       }
-    }, 110);
+    }, 105);
 
     return () => window.clearInterval(interval);
-  }, [cameraState, floorStage, capabilities.isMobile, needsMotionPermission]);
+  }, [cameraState, floorStage, needsMotionPermission]);
 
-  // Wire <model-viewer> progress, load, error, and initial cached-loaded check
+  // Wire <model-viewer> progress, load, error, and instant cache hits
   useEffect(() => {
     const el = modelViewerRef.current;
     if (!el) return;
@@ -599,7 +619,6 @@ export function LiveARCamera({
     el.addEventListener('load', onLoad);
     el.addEventListener('error', onError);
 
-    // Handle immediate cache hits where load already completed before listener attached
     if (el.loaded) {
       onLoad();
     }
@@ -611,18 +630,22 @@ export function LiveARCamera({
     };
   }, [selectedProduct.id]);
 
-  // Re-frame model-viewer as soon as it becomes visible on the floor
+  // Reframe right when model becomes visible on the floor
   useEffect(() => {
     if (floorStage === 'placed' && modelViewerRef.current) {
       const el = modelViewerRef.current;
-      requestAnimationFrame(() => {
-        el.updateFraming();
-      });
+      const raf = requestAnimationFrame(() => el.updateFraming());
+      return () => cancelAnimationFrame(raf);
     }
   }, [floorStage, selectedProduct.id]);
 
+  // Strict tap-to-place: only allowed when floor is detected, camera tilted down, and tap in lower floor zone
   const handleStageTap = async (clientX: number, clientY: number) => {
     if (cameraState !== 'active') return;
+    if (gestureRef.current.moved) {
+      gestureRef.current.moved = false;
+      return;
+    }
 
     if (needsMotionPermission) {
       await requestMotionPermission();
@@ -636,16 +659,15 @@ export function LiveARCamera({
       return;
     }
 
-    const currentPitch = evaluateFloorPitch(
-      orientationRef.current.beta,
-      orientationRef.current.gamma,
-      gravityZRatioRef.current,
-      false
+    const pitch = classifyFloorPitch(
+      smoothedTiltRef.current,
+      false,
+      prevPitchStatusRef.current
     );
-    if (currentPitch === 'too-high' || currentPitch === 'too-flat') {
+    if (pitch.status === 'too-high' || pitch.status === 'too-flat') {
       setFloorStage('scanning');
       setScanProgress(0);
-      showToast('Point your camera down at the floor first');
+      showToast('Tilt your phone down at the floor first');
       return;
     }
 
@@ -655,22 +677,26 @@ export function LiveARCamera({
     const xPct = ((clientX - rect.left) / rect.width) * 100;
     const yPct = ((clientY - rect.top) / rect.height) * 100;
 
-    if (yPct < 48) {
-      showToast('Tap on the detected floor below — cannot place in mid-air');
+    if (yPct < 45) {
+      showToast('Tap on the floor below — cannot place in mid-air');
       return;
     }
 
     const clampedX = Math.min(82, Math.max(18, xPct));
-    const clampedY = Math.min(84, Math.max(50, yPct));
+    const clampedY = Math.min(82, Math.max(48, yPct));
 
+    triggerHaptic(15);
+    outOfViewSinceRef.current = null;
     setReticlePoint({ x: clampedX, y: clampedY });
     setPlacedPos({ x: clampedX, y: clampedY });
     setUserScale(1);
-    setRotationDeg(25);
+    setRotationDeg(22);
     setFloorVisibleWhilePlaced(true);
+    setPlacementTick((t) => t + 1);
     setFloorStage('placed');
   };
 
+  // Smooth multi-touch gestures: 1-finger move/rotate, 2-finger twist + pinch scale
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (floorStage !== 'placed' || !floorVisibleWhilePlaced) return;
 
@@ -684,6 +710,7 @@ export function LiveARCamera({
         startPosX: placedPos.x,
         startPosY: placedPos.y,
         startRotation: rotationDeg,
+        moved: false,
       };
     } else if (e.touches.length >= 2) {
       const t0 = e.touches[0];
@@ -697,6 +724,7 @@ export function LiveARCamera({
         startDist: Math.max(1, Math.hypot(dx, dy)),
         startRotation: rotationDeg,
         startScale: userScale,
+        moved: true,
       };
     }
   };
@@ -710,17 +738,18 @@ export function LiveARCamera({
       const t = e.touches[0];
       const dx = t.clientX - gestureRef.current.startX;
       const dy = t.clientY - gestureRef.current.startY;
+      if (Math.hypot(dx, dy) > 4) gestureRef.current.moved = true;
 
       if (dragMode === 'rotate') {
-        setRotationDeg(gestureRef.current.startRotation + dx * 0.55);
+        setRotationDeg(gestureRef.current.startRotation + dx * 0.6);
       } else {
         const nextX = Math.min(
           86,
           Math.max(14, gestureRef.current.startPosX + (dx / rect.width) * 100)
         );
         const nextY = Math.min(
-          86,
-          Math.max(48, gestureRef.current.startPosY + (dy / rect.height) * 100)
+          84,
+          Math.max(46, gestureRef.current.startPosY + (dy / rect.height) * 100)
         );
         setPlacedPos({ x: nextX, y: nextY });
       }
@@ -756,6 +785,7 @@ export function LiveARCamera({
       startPosX: placedPos.x,
       startPosY: placedPos.y,
       startRotation: rotationDeg,
+      moved: false,
     };
   };
 
@@ -764,22 +794,25 @@ export function LiveARCamera({
       floorStage !== 'placed' ||
       !floorVisibleWhilePlaced ||
       gestureRef.current.mode !== 'drag'
-    )
+    ) {
       return;
+    }
     const rect = stageAreaRef.current?.getBoundingClientRect();
     if (!rect) return;
     const dx = e.clientX - gestureRef.current.startX;
     const dy = e.clientY - gestureRef.current.startY;
+    if (Math.hypot(dx, dy) > 4) gestureRef.current.moved = true;
+
     if (dragMode === 'rotate') {
-      setRotationDeg(gestureRef.current.startRotation + dx * 0.55);
+      setRotationDeg(gestureRef.current.startRotation + dx * 0.6);
     } else {
       const nextX = Math.min(
         86,
         Math.max(14, gestureRef.current.startPosX + (dx / rect.width) * 100)
       );
       const nextY = Math.min(
-        86,
-        Math.max(48, gestureRef.current.startPosY + (dy / rect.height) * 100)
+        84,
+        Math.max(46, gestureRef.current.startPosY + (dy / rect.height) * 100)
       );
       setPlacedPos({ x: nextX, y: nextY });
     }
@@ -790,37 +823,46 @@ export function LiveARCamera({
   };
 
   const handleResetRealSize = () => {
+    triggerHaptic(10);
     setUserScale(1);
-    showToast('Reset to 1:1 real-world size');
+    showToast('Reset to real 1:1 size');
   };
 
   const handleRescanFloor = () => {
+    triggerHaptic(10);
     setFloorStage('scanning');
     setScanProgress(0);
     setFloorVisibleWhilePlaced(true);
-    setScanHint('Point your camera at the floor and move your phone slowly');
-    prevFrameSampleRef.current = null;
+    outOfViewSinceRef.current = null;
+    setScanHint('Point your camera at the floor and move slowly');
+    analyzerRef.current?.reset();
   };
 
   const handleRemovePlacedProduct = () => {
+    triggerHaptic(10);
     setFloorStage('floor-detected');
     setFloorVisibleWhilePlaced(true);
+    outOfViewSinceRef.current = null;
     setUserScale(1);
-    setRotationDeg(25);
-    showToast('Removed from floor — tap floor to place another');
+    setRotationDeg(22);
+    showToast('Removed — tap floor to place another');
   };
 
+  // Strictly one product active at a time; all others stay enabled for clean 1-for-1 swap
   const handleSelectProductInAR = (item: Product) => {
     if (item.id === selectedProduct.id) return;
+    triggerHaptic(10);
     setSelectedProduct(item);
     setUserScale(1);
-    setRotationDeg(25);
+    setRotationDeg(22);
     if (floorStage === 'placed') {
-      showToast(`Switched to ${item.category}`);
+      setPlacementTick((t) => t + 1);
+      showToast(`Trying ${item.category}`);
     }
   };
 
   const handleVariantChange = (variant: string) => {
+    triggerHaptic(8);
     setSelectedVariant(variant);
     if (modelViewerRef.current) {
       modelViewerRef.current.variantName = variant;
@@ -833,6 +875,7 @@ export function LiveARCamera({
     const viewer = modelViewerRef.current;
     if (!stage) return;
 
+    triggerHaptic(14);
     try {
       const width = stage.clientWidth || 1080;
       const height = stage.clientHeight || 1920;
@@ -888,7 +931,7 @@ export function LiveARCamera({
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      showToast('Room AR photo saved');
+      showToast('Room photo saved');
     } catch {
       showToast('Unable to capture screenshot');
     }
@@ -897,40 +940,43 @@ export function LiveARCamera({
   const handleLaunchNativeAR = async () => {
     const viewer = modelViewerRef.current;
     if (!viewer || !viewer.canActivateAR) {
-      showToast('Continue placing on the detected floor in this camera view');
+      showToast('Place directly on the detected floor below');
       return;
     }
+    triggerHaptic(12);
     try {
       stopCamera();
       await viewer.activateAR();
     } catch {
       startBackCamera();
-      showToast('Continuing in live camera floor-scan mode');
+      showToast('Returned to live camera AR mode');
     }
   };
 
   const instructionText = useMemo(() => {
-    if (floorStage === 'floor-detected') return 'Floor detected, tap on the floor to place';
+    if (floorStage === 'floor-detected') return 'Floor detected, tap to place';
     if (floorStage === 'placed') {
       return floorVisibleWhilePlaced
         ? 'Drag to move, twist to rotate'
-        : 'Floor out of view — point camera back down at the floor';
+        : 'Point camera back down at the floor';
     }
     return scanHint;
   }, [floorStage, floorVisibleWhilePlaced, scanHint]);
 
   const depthScale = useMemo(() => {
-    const t = (placedPos.y - 48) / (86 - 48);
-    return 0.78 + Math.max(0, Math.min(1, t)) * 0.45;
+    const t = (placedPos.y - 46) / (84 - 46);
+    return 0.76 + Math.max(0, Math.min(1, t)) * 0.48;
   }, [placedPos.y]);
 
-  const effectiveSizePx = Math.round(290 * depthScale * userScale);
-
+  // Scale box proportionally to screen width on small phones vs tablets/desktops
+  const baseBoxPx = capabilities.isMobile ? 265 : 310;
+  const effectiveSizePx = Math.round(baseBoxPx * depthScale * userScale);
   const isPlacedAndVisible = floorStage === 'placed' && floorVisibleWhilePlaced;
+  const isAimedTooHigh = pitchStatus === 'too-high' || !floorVisibleWhilePlaced;
 
   return (
     <div className="relative w-full h-[calc(100dvh-3.5rem)] bg-stone-950 overflow-hidden select-none">
-      {/* Live Back Camera Video Stream */}
+      {/* Live Back Camera Stream */}
       <video
         ref={videoRef}
         playsInline
@@ -938,6 +984,17 @@ export function LiveARCamera({
         autoPlay
         className="absolute inset-0 w-full h-full object-cover"
       />
+
+      {/* Camera Starting Indicator */}
+      {cameraState === 'requesting' && (
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center bg-stone-950 text-white gap-3 p-6 text-center">
+          <Loader2 className="w-7 h-7 animate-spin text-emerald-400" />
+          <p className="text-sm font-medium">Opening back camera...</p>
+          <p className="text-xs text-stone-400 max-w-xs">
+            Allow camera access if prompted so RoomFit AR can detect your floor.
+          </p>
+        </div>
+      )}
 
       {/* Interactive Floor Stage */}
       <div
@@ -952,26 +1009,30 @@ export function LiveARCamera({
         onMouseLeave={handleMouseUp}
         className="relative z-10 w-full h-full touch-none"
       >
-        {/* Visual Floor Zone Boundary Guide during scanning/floor-detected */}
+        {/* Subtle Floor Zone Horizon Guide during scan / placement */}
         {cameraState === 'active' && floorStage !== 'placed' && (
           <div
-            className="pointer-events-none absolute inset-x-0 bottom-0 h-[52%] border-t border-dashed border-white/20 bg-gradient-to-t from-emerald-950/20 via-transparent to-transparent"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-[55%] border-t border-dashed border-white/20 bg-gradient-to-t from-emerald-950/20 via-transparent to-transparent"
             aria-hidden="true"
           />
         )}
 
-        {/* Live Tracked Floor Feature Dots */}
+        {/* Tracked Floor Surface Feature Dots */}
         {cameraState === 'active' &&
           floorStage !== 'placed' &&
           pitchStatus !== 'too-high' &&
           featureDots.map((dot) => (
             <div
               key={dot.id}
-              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-150"
-              style={{ left: `${dot.x}%`, top: `${dot.y}%`, opacity: 0.4 + dot.strength * 0.5 }}
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-opacity duration-150"
+              style={{
+                left: `${dot.x}%`,
+                top: `${dot.y}%`,
+                opacity: 0.35 + dot.strength * 0.55,
+              }}
             >
               <div
-                className={`w-2.5 h-2.5 rounded-full border ${
+                className={`w-2 h-2 rounded-full border ${
                   floorStage === 'floor-detected'
                     ? 'bg-emerald-400 border-white shadow-[0_0_8px_rgba(52,211,153,0.9)]'
                     : 'bg-white/80 border-white/40'
@@ -980,73 +1041,81 @@ export function LiveARCamera({
             </div>
           ))}
 
-        {/* Floor Detection Reticle */}
+        {/* Dynamic Perspective Floor Detection Reticle */}
         {cameraState === 'active' && floorStage !== 'placed' && (
           <div
             className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 flex flex-col items-center"
             style={{ left: `${reticlePoint.x}%`, top: `${reticlePoint.y}%` }}
           >
-            <div
-              className="relative flex items-center justify-center"
-              style={{ transform: 'perspective(520px) rotateX(64deg)' }}
-            >
-              <div
-                className={`reticle-ring w-48 h-48 rounded-full border-[3px] flex items-center justify-center transition-colors duration-300 ${
-                  pitchStatus === 'too-high'
-                    ? 'border-amber-400/75 border-dashed bg-amber-950/25'
-                    : floorStage === 'floor-detected'
-                    ? 'border-emerald-400 bg-emerald-400/20 shadow-[0_0_36px_rgba(52,211,153,0.5)]'
-                    : 'border-white/80 border-dashed bg-black/15'
-                }`}
-              >
-                <div
-                  className={`w-28 h-28 rounded-full border transition-colors ${
-                    pitchStatus === 'too-high'
-                      ? 'border-amber-300/60'
-                      : floorStage === 'floor-detected'
-                      ? 'border-emerald-300/90'
-                      : 'border-white/45'
-                  }`}
-                />
-                <div
-                  className={`absolute w-3.5 h-3.5 rounded-full ${
-                    pitchStatus === 'too-high'
-                      ? 'bg-amber-400'
-                      : floorStage === 'floor-detected'
-                      ? 'bg-emerald-400'
-                      : 'bg-white'
-                  }`}
-                />
-              </div>
-            </div>
-
-            {floorStage === 'scanning' && pitchStatus !== 'too-high' && !needsMotionPermission && (
-              <div className="mt-2 flex flex-col items-center gap-1.5">
-                <div className="w-40 h-1.5 rounded-full bg-black/50 overflow-hidden border border-white/15">
-                  <div
-                    className="h-full bg-emerald-400 transition-all duration-150"
-                    style={{ width: `${Math.max(scanProgress, 4)}%` }}
-                  />
-                </div>
-                <span className="text-[11px] font-mono text-white/90 bg-black/50 px-2 py-0.5 rounded tabular-nums">
-                  Floor scan {scanProgress}%
+            {pitchStatus === 'too-high' ? (
+              <div className="flex flex-col items-center gap-2 bg-amber-950/85 backdrop-blur-md border border-amber-400/50 text-amber-100 px-4 py-3 rounded-2xl shadow-lg">
+                <ArrowDown className="w-6 h-6 text-amber-300 animate-bounce" />
+                <span className="text-xs font-medium whitespace-nowrap">
+                  Aim camera down at the floor
                 </span>
               </div>
-            )}
+            ) : (
+              <>
+                <div
+                  className="relative flex items-center justify-center transition-transform duration-150"
+                  style={{
+                    transform: `perspective(520px) rotateX(${reticleTiltDeg}deg)`,
+                  }}
+                >
+                  <div
+                    className={`reticle-ring w-44 h-44 sm:w-48 sm:h-48 rounded-full border-[3px] flex items-center justify-center transition-colors duration-200 ${
+                      floorStage === 'floor-detected'
+                        ? 'border-emerald-400 bg-emerald-400/20 shadow-[0_0_32px_rgba(52,211,153,0.48)]'
+                        : 'border-white/80 border-dashed bg-black/15'
+                    }`}
+                  >
+                    <div
+                      className={`w-24 h-24 sm:w-28 sm:h-28 rounded-full border transition-colors ${
+                        floorStage === 'floor-detected'
+                          ? 'border-emerald-300/90'
+                          : 'border-white/45'
+                      }`}
+                    />
+                    <div
+                      className={`absolute w-3 h-3 rounded-full ${
+                        floorStage === 'floor-detected' ? 'bg-emerald-400' : 'bg-white'
+                      }`}
+                    />
+                  </div>
+                </div>
 
-            {floorStage === 'floor-detected' && (
-              <div className="mt-3 px-3.5 py-1.5 rounded-xl bg-emerald-500 text-stone-950 text-xs font-semibold shadow-lg">
-                {modelLoaded
-                  ? `Tap floor here to place ${selectedProduct.category.toLowerCase()}`
-                  : `Loading ${selectedProduct.category.toLowerCase()} (${modelProgress}%) — tap floor`}
-              </div>
+                {floorStage === 'scanning' && !needsMotionPermission && (
+                  <div className="mt-2 flex flex-col items-center gap-1.5">
+                    <div className="w-36 h-1.5 rounded-full bg-black/55 overflow-hidden border border-white/15">
+                      <div
+                        className="h-full bg-emerald-400 transition-all duration-100"
+                        style={{ width: `${Math.max(scanProgress, 6)}%` }}
+                      />
+                    </div>
+                    <span className="text-[11px] font-mono text-white/95 bg-black/55 px-2.5 py-0.5 rounded-md tabular-nums">
+                      Scanning floor {scanProgress}%
+                    </span>
+                  </div>
+                )}
+
+                {floorStage === 'floor-detected' && (
+                  <div className="mt-2.5 px-4 py-1.5 rounded-xl bg-emerald-400 text-stone-950 text-xs font-semibold shadow-lg whitespace-nowrap">
+                    {modelLoaded
+                      ? `Tap floor to place ${selectedProduct.category}`
+                      : `Preparing ${selectedProduct.category} (${modelProgress}%)`}
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}
 
-        {/* Preloaded & Placed 3D Furniture Model (visibility keeps WebGL active so it appears instantly on tap) */}
+        {/* Single Placed 3D Furniture Model with Grounded Contact Shadow */}
         <div
-          className="absolute -translate-x-1/2 -translate-y-[74%] pointer-events-none"
+          key={`anchor-${placementTick}`}
+          className={`absolute pointer-events-none ${
+            isPlacedAndVisible ? 'furniture-drop-in' : '-translate-x-1/2 -translate-y-[74%]'
+          }`}
           style={{
             left: `${placedPos.x}%`,
             top: `${placedPos.y}%`,
@@ -1056,10 +1125,18 @@ export function LiveARCamera({
             opacity: isPlacedAndVisible ? 1 : 0,
           }}
         >
+          {/* Soft ambient contact shadow anchoring the piece on the real floor */}
+          {modelLoaded && isPlacedAndVisible && (
+            <div
+              className="absolute left-1/2 bottom-[16%] -translate-x-1/2 w-[74%] h-[18%] rounded-full bg-black/38 blur-md"
+              aria-hidden="true"
+            />
+          )}
+
           <model-viewer
             key={selectedProduct.id}
             ref={modelViewerRef}
-            className="ar-live-model-viewer"
+            className="ar-live-model-viewer relative z-10"
             src={selectedProduct.glbUrl}
             ios-src={selectedProduct.usdzUrl}
             alt={selectedProduct.name}
@@ -1067,8 +1144,8 @@ export function LiveARCamera({
             ar-modes="webxr scene-viewer quick-look"
             ar-placement="floor"
             ar-scale="auto"
-            shadow-intensity="1.2"
-            shadow-softness="0.85"
+            shadow-intensity="1.25"
+            shadow-softness="0.9"
             environment-image="neutral"
             tone-mapping="commerce"
             camera-orbit={`${rotationDeg}deg 72deg auto`}
@@ -1076,12 +1153,12 @@ export function LiveARCamera({
             loading="eager"
           />
 
-          {/* Clear loading indicator with real percentage if GLB is still downloading */}
+          {/* Live progress pill if model is still downloading */}
           {!modelLoaded && isPlacedAndVisible && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-              <div className="px-3.5 py-2.5 rounded-xl bg-stone-950/85 backdrop-blur-md text-white text-xs text-center border border-white/15 shadow-lg w-48 space-y-1.5">
+            <div className="absolute inset-0 z-20 flex items-center justify-center">
+              <div className="px-4 py-2.5 rounded-xl bg-stone-950/85 backdrop-blur-md text-white text-xs text-center border border-white/15 shadow-lg w-48 space-y-1.5">
                 <p className="font-medium">
-                  {modelError ? 'Model failed to load' : `Loading 3D model ${modelProgress}%`}
+                  {modelError ? 'Could not load 3D model' : `Loading 3D ${modelProgress}%`}
                 </p>
                 {!modelError && (
                   <div className="w-full h-1.5 rounded-full bg-white/20 overflow-hidden">
@@ -1096,9 +1173,9 @@ export function LiveARCamera({
           )}
         </div>
 
-        {/* Camera Permission / Unavailable Fallback Overlay */}
+        {/* Camera Permission Denied / Unavailable Fallback */}
         {(cameraState === 'denied' || cameraState === 'unavailable') && (
-          <div className="absolute inset-0 z-30 flex items-center justify-center bg-stone-950/85 backdrop-blur-md p-5">
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-stone-950/88 backdrop-blur-md p-5">
             <div className="w-full max-w-md rounded-2xl bg-white text-stone-900 p-6 shadow-2xl space-y-4">
               <div className="flex items-start gap-3">
                 <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
@@ -1108,7 +1185,7 @@ export function LiveARCamera({
                   <h2 className="text-base font-semibold">
                     {cameraState === 'denied'
                       ? 'Back camera access required'
-                      : 'Camera unavailable on this device'}
+                      : 'Camera unavailable here'}
                   </h2>
                   <p className="text-sm text-stone-600 mt-1 leading-relaxed">
                     {cameraError}
@@ -1121,16 +1198,16 @@ export function LiveARCamera({
                   <button
                     type="button"
                     onClick={startBackCamera}
-                    className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-emerald-950 text-white text-sm font-medium inline-flex items-center justify-center gap-2 hover:bg-emerald-900 transition-colors"
+                    className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl bg-emerald-950 text-white text-sm font-medium inline-flex items-center justify-center gap-2 hover:bg-emerald-900 active:scale-[0.99] transition-all"
                   >
                     <RefreshCw className="w-4 h-4" />
-                    <span>Open Back Camera</span>
+                    <span>Retry Camera</span>
                   </button>
                 )}
                 <button
                   type="button"
                   onClick={onOpenCatalog}
-                  className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl border border-stone-300 bg-white text-stone-900 text-sm font-medium inline-flex items-center justify-center gap-2 hover:bg-stone-50 transition-colors"
+                  className="flex-1 min-h-[48px] px-4 py-2.5 rounded-xl border border-stone-300 bg-white text-stone-900 text-sm font-medium inline-flex items-center justify-center gap-2 hover:bg-stone-50 active:scale-[0.99] transition-all"
                 >
                   <Grid className="w-4 h-4" />
                   <span>Browse 3D Catalog</span>
@@ -1140,7 +1217,7 @@ export function LiveARCamera({
           </div>
         )}
 
-        {/* Top HUD: Stage Instructions + Real-World Dimensions */}
+        {/* Top HUD: Compact, daylight-legible instruction & real dimensions */}
         {cameraState === 'active' && (
           <div className="pointer-events-none absolute inset-x-0 top-0 z-20 p-3 sm:p-4 flex flex-col items-center gap-2">
             <div className="w-full max-w-2xl flex items-center justify-between gap-2">
@@ -1150,32 +1227,33 @@ export function LiveARCamera({
                   e.stopPropagation();
                   onOpenCatalog();
                 }}
-                className="pointer-events-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-stone-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-medium inline-flex items-center gap-1.5 hover:bg-stone-900/90"
+                aria-label="Open furniture catalog"
+                className="pointer-events-auto min-h-[44px] min-w-[44px] px-3 py-2 rounded-xl bg-stone-950/75 backdrop-blur-md border border-white/15 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
               >
-                <Grid className="w-4 h-4" />
-                <span>Catalog</span>
+                <Grid className="w-4 h-4 shrink-0" />
+                <span className="hidden sm:inline">Catalog</span>
               </button>
 
               <div
-                className={`backdrop-blur-md border px-4 py-2.5 rounded-xl shadow-lg text-center max-w-xs sm:max-w-sm transition-colors ${
-                  pitchStatus === 'too-high' || !floorVisibleWhilePlaced
+                className={`flex-1 max-w-sm backdrop-blur-md border px-3.5 py-2.5 rounded-xl shadow-lg text-center transition-colors ${
+                  isAimedTooHigh
                     ? 'bg-amber-950/90 border-amber-400/50 text-amber-100'
                     : floorStage === 'floor-detected'
                     ? 'bg-emerald-950/90 border-emerald-400/50 text-white'
                     : 'bg-stone-950/80 border-white/15 text-white'
                 }`}
               >
-                <div className="flex items-center justify-center gap-2 text-xs sm:text-sm font-medium">
+                <div className="flex items-center justify-center gap-2 text-xs sm:text-sm font-medium leading-snug">
                   <ScanLine
                     className={`w-4 h-4 shrink-0 ${
-                      pitchStatus === 'too-high' || !floorVisibleWhilePlaced
+                      isAimedTooHigh
                         ? 'text-amber-300'
                         : floorStage === 'floor-detected' || floorStage === 'placed'
                         ? 'text-emerald-400'
                         : 'text-white/80'
                     }`}
                   />
-                  <span>{instructionText}</span>
+                  <span className="truncate">{instructionText}</span>
                 </div>
               </div>
 
@@ -1186,15 +1264,15 @@ export function LiveARCamera({
                   onOpenOnboarding();
                 }}
                 aria-label="How it works"
-                className="pointer-events-auto min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-stone-950/75 backdrop-blur-md border border-white/15 text-white hover:bg-stone-900/90"
+                className="pointer-events-auto min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl bg-stone-950/75 backdrop-blur-md border border-white/15 text-white active:scale-95 transition-transform"
               >
                 <HelpCircle className="w-4 h-4" />
               </button>
             </div>
 
             <div className="flex flex-wrap items-center justify-center gap-2">
-              <div className="bg-white/90 backdrop-blur-md text-stone-900 px-3 py-1.5 rounded-lg shadow-sm border border-stone-200/70 inline-flex items-center gap-2 text-xs font-mono tabular-nums">
-                <Ruler className="w-3.5 h-3.5 text-emerald-900" />
+              <div className="bg-white/92 backdrop-blur-md text-stone-900 px-3 py-1.5 rounded-lg shadow-sm border border-stone-200/70 inline-flex items-center gap-1.5 text-xs font-mono tabular-nums">
+                <Ruler className="w-3.5 h-3.5 text-emerald-900 shrink-0" />
                 <span>{formatDimensionsMeters(selectedProduct.dimensions)}</span>
                 {floorStage === 'placed' && userScale !== 1 && (
                   <span className="text-stone-500">· {Math.round(userScale * 100)}%</span>
@@ -1208,7 +1286,7 @@ export function LiveARCamera({
                     e.stopPropagation();
                     requestMotionPermission();
                   }}
-                  className="pointer-events-auto min-h-[38px] px-3.5 py-1.5 rounded-lg bg-amber-400 text-stone-950 text-xs font-semibold inline-flex items-center gap-1.5 shadow-md"
+                  className="pointer-events-auto min-h-[38px] px-3.5 py-1.5 rounded-lg bg-amber-400 text-stone-950 text-xs font-semibold inline-flex items-center gap-1.5 shadow-md active:scale-95 transition-transform"
                 >
                   <Compass className="w-4 h-4" />
                   <span>Enable Floor Sensor</span>
@@ -1222,40 +1300,44 @@ export function LiveARCamera({
                     e.stopPropagation();
                     handleLaunchNativeAR();
                   }}
-                  className="pointer-events-auto min-h-[38px] px-3.5 py-1.5 rounded-lg bg-emerald-500 text-stone-950 text-xs font-semibold inline-flex items-center gap-1.5 shadow-md"
+                  className="pointer-events-auto min-h-[38px] px-3.5 py-1.5 rounded-lg bg-emerald-400 text-stone-950 text-xs font-semibold inline-flex items-center gap-1.5 shadow-md active:scale-95 transition-transform"
                 >
                   <View className="w-4 h-4" />
-                  <span>True 3D AR Floor Mode</span>
+                  <span>Native 3D AR</span>
                 </button>
               )}
             </div>
           </div>
         )}
 
-        {/* Bottom HUD: Placement Controls + Furniture Picker */}
+        {/* Bottom Thumb-Zone HUD: Actions, Variants, Single-Product Switcher */}
         {cameraState === 'active' && (
           <div
             onClick={(e) => e.stopPropagation()}
             onTouchStart={(e) => e.stopPropagation()}
             onMouseDown={(e) => e.stopPropagation()}
-            className="absolute inset-x-0 bottom-0 z-20 p-3 sm:p-4 bg-gradient-to-t from-black/85 via-black/45 to-transparent space-y-2.5"
+            className="absolute inset-x-0 bottom-0 z-20 pt-8 px-3 sm:px-4 pb-safe bg-gradient-to-t from-black/88 via-black/50 to-transparent space-y-2.5"
           >
+            {/* Single-row scrollable quick-action bar when furniture is placed */}
             {floorStage === 'placed' && (
-              <div className="max-w-2xl mx-auto flex flex-wrap items-center justify-center gap-2">
+              <div className="max-w-2xl mx-auto flex items-center sm:justify-center gap-2 overflow-x-auto scrollbar-none pb-0.5">
                 <button
                   type="button"
-                  onClick={() => setDragMode((m) => (m === 'move' ? 'rotate' : 'move'))}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-stone-900/90 backdrop-blur-md border border-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                  onClick={() => {
+                    triggerHaptic(8);
+                    setDragMode((m) => (m === 'move' ? 'rotate' : 'move'));
+                  }}
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-stone-900/90 backdrop-blur-md border border-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 active:scale-95 transition-transform"
                 >
                   {dragMode === 'move' ? (
                     <>
                       <Move className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>1-finger: Move</span>
+                      <span>Move</span>
                     </>
                   ) : (
                     <>
                       <RotateCw className="w-3.5 h-3.5 text-emerald-400" />
-                      <span>1-finger: Rotate</span>
+                      <span>Rotate</span>
                     </>
                   )}
                 </button>
@@ -1263,16 +1345,16 @@ export function LiveARCamera({
                 <button
                   type="button"
                   onClick={handleResetRealSize}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-white/95 text-stone-900 text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm"
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-white/95 text-stone-900 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-sm active:scale-95 transition-transform"
                 >
                   <RotateCcw className="w-3.5 h-3.5 text-emerald-900" />
-                  <span>Reset to real size</span>
+                  <span>Reset 1:1</span>
                 </button>
 
                 <button
                   type="button"
                   onClick={handleRemovePlacedProduct}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-stone-900/90 backdrop-blur-md border border-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-stone-900/90 backdrop-blur-md border border-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 active:scale-95 transition-transform"
                 >
                   <Trash2 className="w-3.5 h-3.5 text-amber-300" />
                   <span>Remove</span>
@@ -1281,7 +1363,7 @@ export function LiveARCamera({
                 <button
                   type="button"
                   onClick={handleRescanFloor}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-stone-900/90 backdrop-blur-md border border-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-stone-900/90 backdrop-blur-md border border-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 active:scale-95 transition-transform"
                 >
                   <ScanLine className="w-3.5 h-3.5" />
                   <span>Re-scan</span>
@@ -1290,26 +1372,27 @@ export function LiveARCamera({
                 <button
                   type="button"
                   onClick={handleTakeScreenshot}
-                  className="min-h-[42px] px-3.5 py-2 rounded-xl bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm"
+                  className="min-h-[44px] px-3.5 py-2 rounded-xl bg-emerald-900 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-sm active:scale-95 transition-transform"
                 >
                   <Camera className="w-3.5 h-3.5" />
-                  <span>Screenshot</span>
+                  <span>Save Photo</span>
                 </button>
               </div>
             )}
 
+            {/* Color Variants Strip (only when active model exposes variants) */}
             {variants.length > 0 && isPlacedAndVisible && (
-              <div className="max-w-2xl mx-auto flex items-center justify-center gap-1.5 overflow-x-auto pb-0.5">
-                <Sparkles className="w-3.5 h-3.5 text-emerald-300 shrink-0 mr-1" />
+              <div className="max-w-2xl mx-auto flex items-center sm:justify-center gap-1.5 overflow-x-auto scrollbar-none pb-0.5">
+                <Sparkles className="w-3.5 h-3.5 text-emerald-300 shrink-0 mr-0.5" />
                 {variants.map((variant) => (
                   <button
                     key={variant}
                     type="button"
                     onClick={() => handleVariantChange(variant)}
-                    className={`min-h-[36px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                    className={`min-h-[38px] px-3 py-1 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 transition-colors active:scale-95 ${
                       selectedVariant === variant
                         ? 'bg-white text-stone-900'
-                        : 'bg-stone-900/75 text-white/90 border border-white/15'
+                        : 'bg-stone-900/80 text-white/90 border border-white/15'
                     }`}
                   >
                     {variant}
@@ -1318,8 +1401,8 @@ export function LiveARCamera({
               </div>
             )}
 
-            {/* Horizontal Furniture Selector Strip */}
-            <div className="max-w-3xl mx-auto flex items-center gap-2 overflow-x-auto pb-1">
+            {/* Single-Active Furniture Picker Carousel */}
+            <div className="max-w-3xl mx-auto flex items-center gap-2 overflow-x-auto scrollbar-none pb-0.5">
               {PRODUCTS.map((item) => {
                 const active = item.id === selectedProduct.id;
                 return (
@@ -1328,17 +1411,19 @@ export function LiveARCamera({
                     type="button"
                     onClick={() => handleSelectProductInAR(item)}
                     aria-pressed={active}
-                    className={`min-h-[52px] px-2.5 py-1.5 rounded-xl flex items-center gap-2.5 shrink-0 transition-all border ${
+                    className={`min-h-[54px] px-2.5 py-1.5 rounded-xl flex items-center gap-2.5 shrink-0 transition-all border active:scale-95 ${
                       active
                         ? 'bg-white text-stone-900 border-white shadow-md'
-                        : 'bg-stone-950/75 text-white border-white/15 backdrop-blur-md hover:bg-stone-900'
+                        : 'bg-stone-950/78 text-white border-white/15 backdrop-blur-md hover:bg-stone-900'
                     }`}
                   >
                     <img
                       src={item.thumbnail}
                       alt={item.name}
+                      loading="lazy"
+                      decoding="async"
                       referrerPolicy="no-referrer"
-                      className="w-9 h-9 rounded-lg object-cover shrink-0 bg-stone-200"
+                      className="w-10 h-10 rounded-lg object-cover shrink-0 bg-stone-200"
                     />
                     <div className="text-left pr-1">
                       <p className="text-xs font-semibold leading-tight whitespace-nowrap">
@@ -1359,7 +1444,7 @@ export function LiveARCamera({
               <button
                 type="button"
                 onClick={() => onOpenProductDetail(selectedProduct)}
-                className="min-h-[52px] px-3.5 py-2 rounded-xl bg-stone-900/85 border border-white/20 text-white text-xs font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-1.5"
+                className="min-h-[54px] px-3.5 py-2 rounded-xl bg-stone-900/88 border border-white/20 text-white text-xs font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 active:scale-95 transition-transform"
               >
                 <View className="w-4 h-4 text-emerald-400" />
                 <span>3D Details</span>
@@ -1368,12 +1453,13 @@ export function LiveARCamera({
           </div>
         )}
 
+        {/* Toast Feedback */}
         {toastMessage && (
           <div
             role="status"
-            className="pointer-events-none fixed top-28 left-1/2 -translate-x-1/2 z-40 bg-stone-950/90 text-white text-xs font-medium px-4 py-2 rounded-xl shadow-lg border border-white/15 inline-flex items-center gap-1.5"
+            className="pointer-events-none fixed top-28 left-1/2 -translate-x-1/2 z-40 bg-stone-950/92 text-white text-xs font-medium px-4 py-2 rounded-xl shadow-lg border border-white/15 inline-flex items-center gap-1.5 whitespace-nowrap"
           >
-            <Check className="w-3.5 h-3.5 text-emerald-400" />
+            <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span>{toastMessage}</span>
           </div>
         )}

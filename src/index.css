@@ -10,11 +10,30 @@
   html {
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: none;
+  }
+
+  body {
+    overscroll-behavior-y: none;
   }
 
   h1, h2, h3, h4, .font-display {
     font-family: var(--font-display);
   }
+}
+
+/* Hide scrollbars cleanly on touch carousels */
+.scrollbar-none {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+.scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* Safe-area bottom padding helper for iOS home indicator */
+.pb-safe {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
 
 /* Custom model-viewer host styling */
@@ -56,20 +75,37 @@ model-viewer[ar-status="object-placed"] .studio-only-overlay {
 @keyframes subtle-reticle-pulse {
   0%, 100% {
     transform: scale(1);
-    opacity: 0.9;
+    opacity: 0.94;
   }
   50% {
-    transform: scale(1.06);
-    opacity: 0.65;
+    transform: scale(1.05);
+    opacity: 0.72;
   }
 }
 
 .reticle-ring {
-  animation: subtle-reticle-pulse 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  animation: subtle-reticle-pulse 1.9s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  will-change: transform, opacity;
+}
+
+@keyframes floor-drop-in {
+  0% {
+    transform: translate(-50%, -82%) scale(0.88);
+    opacity: 0;
+  }
+  100% {
+    transform: translate(-50%, -74%) scale(1);
+    opacity: 1;
+  }
+}
+
+.furniture-drop-in {
+  animation: floor-drop-in 220ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .reticle-ring {
+  .reticle-ring,
+  .furniture-drop-in {
     animation: none;
   }
 }

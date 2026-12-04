@@ -14,13 +14,15 @@ export function ProductCard({ product, onSelect }: ProductCardProps) {
     <button
       type="button"
       onClick={() => onSelect(product)}
-      className="group text-left w-full bg-white rounded-2xl border border-stone-200/80 overflow-hidden shadow-[0_1px_2px_rgba(24,24,27,0.04)] hover:shadow-[0_10px_24px_rgba(24,24,27,0.08)] hover:-translate-y-0.5 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-900 flex flex-col"
+      className="group text-left w-full bg-white rounded-2xl border border-stone-200/80 overflow-hidden shadow-[0_1px_2px_rgba(24,24,27,0.04)] hover:shadow-[0_10px_24px_rgba(24,24,27,0.08)] hover:-translate-y-0.5 active:scale-[0.99] transition-all duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-900 flex flex-col"
     >
       <div className="relative aspect-[4/3] w-full bg-[#F1EFEA] overflow-hidden">
         {!imgError ? (
           <img
             src={product.thumbnail}
             alt={product.name}
+            loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setImgError(true)}
             className="w-full h-full object-cover object-center group-hover:scale-[1.03] transition-transform duration-300 ease-out"

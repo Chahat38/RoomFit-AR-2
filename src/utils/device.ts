@@ -7,7 +7,11 @@ export interface DeviceCapabilities {
   hasWebXRSupport: boolean;
 }
 
-export async function detectDeviceCapabilities(): Promise<DeviceCapabilities> {
+/**
+ * Synchronous initial capability snapshot so mobile phones never flash desktop UI
+ * (e.g. "Open on phone" QR button) on first render.
+ */
+export function getInitialDeviceCapabilities(): DeviceCapabilities {
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
   const platform = typeof navigator !== 'undefined' ? navigator.platform : '';
   const maxTouchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0;
@@ -15,7 +19,12 @@ export async function detectDeviceCapabilities(): Promise<DeviceCapabilities> {
   const isIPadOS = platform === 'MacIntel' && maxTouchPoints > 1;
   const isIOS = /iPhone|iPad|iPod/i.test(ua) || isIPadOS;
   const isAndroid = /Android/i.test(ua);
-  const isMobile = isIOS || isAndroid || /Mobi|Mobile/i.test(ua);
+  const isCoarsePointer =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches &&
+    window.innerWidth <= 1024;
+  const isMobile = isIOS || isAndroid || /Mobi|Mobile/i.test(ua) || isCoarsePointer;
   const isDesktop = !isMobile;
 
   const isSecureContext =
@@ -23,10 +32,29 @@ export async function detectDeviceCapabilities(): Promise<DeviceCapabilities> {
       ? window.isSecureContext || window.location.protocol === 'https:'
       : true;
 
+  return {
+    isIOS,
+    isAndroid,
+    isMobile,
+    isDesktop,
+    isSecureContext,
+    hasWebXRSupport: false,
+  };
+}
+
+export async function detectDeviceCapabilities(): Promise<DeviceCapabilities> {
+  const base = getInitialDeviceCapabilities();
+
   let hasWebXRSupport = false;
-  const xr = typeof navigator !== 'undefined'
-    ? (navigator as Navigator & { xr?: { isSessionSupported?: (mode: string) => Promise<boolean> } }).xr
-    : undefined;
+  const xr =
+    typeof navigator !== 'undefined'
+      ? (
+          navigator as Navigator & {
+            xr?: { isSessionSupported?: (mode: string) => Promise<boolean> };
+          }
+        ).xr
+      : undefined;
+
   if (xr?.isSessionSupported) {
     try {
       hasWebXRSupport = await xr.isSessionSupported('immersive-ar');
@@ -36,11 +64,7 @@ export async function detectDeviceCapabilities(): Promise<DeviceCapabilities> {
   }
 
   return {
-    isIOS,
-    isAndroid,
-    isMobile,
-    isDesktop,
-    isSecureContext,
+    ...base,
     hasWebXRSupport,
   };
 }
@@ -56,7 +80,7 @@ export type CameraPermissionResult =
  */
 export async function ensureCameraPermission(): Promise<CameraPermissionResult> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-    return { status: 'granted' }; // Let native Scene Viewer / Quick Look handle camera on iOS/older Android
+    return { status: 'granted' };
   }
 
   try {
@@ -89,7 +113,8 @@ export async function ensureCameraPermission(): Promise<CameraPermissionResult> 
     if (errorName === 'NotFoundError' || errorName === 'DevicesNotFoundError') {
       return {
         status: 'unavailable',
-        message: 'No rear camera was detected on this device. You can continue inspecting the piece in 3D.',
+        message:
+          'No rear camera was detected on this device. You can continue inspecting the piece in 3D.',
       };
     }
     return { status: 'granted' };
